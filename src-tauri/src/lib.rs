@@ -1732,7 +1732,7 @@ pub(crate) fn trigger_treat_feed_internal(app: &AppHandle, flavor: Option<String
     let state = app.state::<AppState>();
     let resolved_flavor = {
         let mut s = state.settings.lock().unwrap();
-        if s.cat_breed == "dafeiyu" {
+        if crate::cats::is_anime_sprite_skin(&s.cat_breed) {
             state.treat_active.store(false, Ordering::Relaxed);
             return;
         }

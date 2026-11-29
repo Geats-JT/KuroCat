@@ -181,7 +181,10 @@
     "calico": "Glückskatze",
     "tuxedo": "Tuxedo-Katze",
     "siamese": "Siamkatze",
-    "dafeiyu": "🐳 BigFish"
+    "dafeiyu": "🐳 BigFish",
+    "claude": "🧡 Claude-chan",
+    "gpt": "🐉 GPT-chan",
+    "gemini": "✨ Gemini-chan"
   },
   "toast": {
     "checking": "🔍 Suche nach Updates...",

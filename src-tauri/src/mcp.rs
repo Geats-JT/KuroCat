@@ -1723,7 +1723,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_cats",
-            "description": "List all available KuroCat skins (built-in cats, 'dafeiyu', and custom cats) and show which skin is currently active on screen.",
+            "description": "List all available KuroCat skins (built-in cats, 'dafeiyu', 'claude', 'gpt', 'gemini', and custom cats) and show which skin is currently active on screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -1787,7 +1787,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "switch_cat",
-            "description": "Switch the active skin displayed on the user's desktop by ID (e.g. 'black', 'ragdoll', 'orange-tabby', 'calico', 'tuxedo', 'siamese', 'dafeiyu', or any custom ID).",
+            "description": "Switch the active skin displayed on the user's desktop by ID (e.g. 'black', 'ragdoll', 'orange-tabby', 'calico', 'tuxedo', 'siamese', 'dafeiyu', 'claude', 'gpt', 'gemini', or any custom ID).",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -1822,7 +1822,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "catBreed": { "type": "string", "description": "Active skin ID to switch to (e.g. 'black', 'ragdoll', 'dafeiyu', or custom ID)." },
+                    "catBreed": { "type": "string", "description": "Active skin ID to switch to (e.g. 'black', 'ragdoll', 'dafeiyu', 'claude', 'gpt', 'gemini', or custom ID)." },
                     "laoWuHandover": { "type": "boolean", "default": true, "description": "Play the Lao Wu handover animation when switching between built-in 3D cats (default: true)." },
                     "renderMode": { "type": "string", "enum": ["2d", "3d"], "description": "Visual engine mode: '2d' or '3d'." },
                     "collarColor": { "type": "string", "enum": ["none", "red", "blue", "pink", "green"], "description": "Optional 3D collar & gold bell color." },

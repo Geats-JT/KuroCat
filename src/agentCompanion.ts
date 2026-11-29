@@ -44,6 +44,7 @@ export interface AgentCompanionTarget {
   triggerDizzyDemo?(duration?: number): void;
   triggerWakeDemo?(): void;
   triggerTailPatDemo?(): void;
+  setAgentStatus?(status: AgentStatusKind): void;
 }
 
 // Natural coding keystroke VKs (home-row letters, symbols, space, enter, backspace)
@@ -588,6 +589,7 @@ export class AgentCompanionController {
 
   /** OR logic across live sessions: keep typing animation active as long as any session wants it. */
   private syncTyping(): void {
+    this.getTarget()?.setAgentStatus?.(this.getStatus());
     if (this.privacyPaused) {
       this.stopAutoTyping();
       return;

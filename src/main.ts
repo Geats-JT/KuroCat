@@ -14,7 +14,7 @@ import {
 import { catAudio } from './audio';
 import { AgentCompanionController, type AgentCompanionEvent } from './agentCompanion';
 import { applyPetInteraction, type PetInteractionEvent } from './petInteraction';
-import { DEFAULT_BUILTIN_CATS, type CatSkinConfig } from './catSkins';
+import { DEFAULT_BUILTIN_CATS, isAnimeSpriteSkinId, type CatSkinConfig } from './catSkins';
 import {
   getKeyboardLayout,
   isKeyboardLayoutId,
@@ -383,7 +383,7 @@ function handleTreatEngineUpdate(source: '2d' | '3d', st: TreatStatusSnapshot): 
 }
 
 function startTreatModeDesktop(flavor?: string): void {
-  if (privacyActive || settings.catBreed === 'dafeiyu') {
+  if (privacyActive || isAnimeSpriteSkinId(settings.catBreed)) {
     void invoke('set_treat_active', { active: false }).catch(() => {});
     return;
   }
@@ -543,7 +543,7 @@ function schedule3dDisposeIf2D(): void {
 }
 
 function shouldWearHeadphonesNow(): boolean {
-  if (settings.catBreed === 'dafeiyu') return false;
+  if (isAnimeSpriteSkinId(settings.catBreed)) return false;
   const hm: HeadphoneMode =
     settings.headphoneMode === 'auto' || settings.headphoneMode === 'on'
       ? settings.headphoneMode
@@ -554,7 +554,7 @@ function shouldWearHeadphonesNow(): boolean {
 }
 
 function shouldUseTabletNow(): boolean {
-  if (settings.catBreed === 'dafeiyu') return false;
+  if (isAnimeSpriteSkinId(settings.catBreed)) return false;
   const tm =
     settings.tabletMode === 'mouse' || settings.tabletMode === 'tablet'
       ? settings.tabletMode
@@ -565,7 +565,7 @@ function shouldUseTabletNow(): boolean {
 }
 
 function shouldUseGamepadNow(): boolean {
-  if (settings.catBreed === 'dafeiyu') return false;
+  if (isAnimeSpriteSkinId(settings.catBreed)) return false;
   const gm =
     settings.gamepadMode === 'off' || settings.gamepadMode === 'on'
       ? settings.gamepadMode
@@ -578,7 +578,7 @@ function shouldUseGamepadNow(): boolean {
 function wants3DNow(): boolean {
   return (
     settings.renderMode !== '2d' &&
-    settings.catBreed !== 'dafeiyu' &&
+    !isAnimeSpriteSkinId(settings.catBreed) &&
     !tailPickerOpen &&
     !isWin7Ulw &&
     !webgl3dUnavailable
@@ -610,7 +610,7 @@ function syncEngine3DState(): void {
   if (activeCat && !engine3d.isHandoverActive()) {
     engine3d.setCatSkin(activeCat);
   }
-  engine3d.setCollar(activeCat?.id === 'dafeiyu' ? 'none' : collar);
+  engine3d.setCollar(isAnimeSpriteSkinId(activeCat?.id) ? 'none' : collar);
   engine3d.setHeadphones(shouldWearHeadphonesNow());
   engine3d.setTabletActive(shouldUseTabletNow());
   engine3d.setGamepadActive(shouldUseGamepadNow());
@@ -928,7 +928,7 @@ function syncMenuUI(): void {
   document.querySelectorAll<HTMLButtonElement>('[data-collar]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.collar === collarColor);
   });
-  const isDafeiyu = settings.catBreed === 'dafeiyu';
+  const isDafeiyu = isAnimeSpriteSkinId(settings.catBreed);
   if (isDafeiyu && treatModeActive) {
     cleanupTreatModeDesktop(true);
   }
@@ -954,7 +954,7 @@ function syncMenuUI(): void {
   });
   const headphoneRowEl = document.getElementById('headphone-row');
   if (headphoneRowEl) {
-    headphoneRowEl.classList.toggle('hidden', settings.catBreed === 'dafeiyu');
+    headphoneRowEl.classList.toggle('hidden', isDafeiyu);
   }
 
   const tabletMode =
@@ -966,7 +966,7 @@ function syncMenuUI(): void {
   });
   const tabletRowEl = document.getElementById('tablet-row');
   if (tabletRowEl) {
-    tabletRowEl.classList.toggle('hidden', settings.catBreed === 'dafeiyu');
+    tabletRowEl.classList.toggle('hidden', isDafeiyu);
   }
 
   const gamepadMode =
@@ -983,11 +983,11 @@ function syncMenuUI(): void {
   });
   const eyeGazeRowEl = document.getElementById('eye-gaze-row');
   if (eyeGazeRowEl) {
-    eyeGazeRowEl.classList.toggle('hidden', settings.catBreed === 'dafeiyu');
+    eyeGazeRowEl.classList.toggle('hidden', isDafeiyu);
   }
   const gamepadRowEl = document.getElementById('gamepad-row');
   if (gamepadRowEl) {
-    gamepadRowEl.classList.toggle('hidden', settings.catBreed === 'dafeiyu');
+    gamepadRowEl.classList.toggle('hidden', isDafeiyu);
   }
 
   const headerEl = document.getElementById('menu-header');
@@ -1027,7 +1027,7 @@ function syncMenuUI(): void {
     active3d &&
     engine3d &&
     !engine3d.isContextLost() &&
-    prevCatId !== 'dafeiyu' &&
+    !isAnimeSpriteSkinId(prevCatId) &&
     activeCat
   ) {
     engine3d.transitionToSkin(activeCat, prevCatSkin ?? undefined);

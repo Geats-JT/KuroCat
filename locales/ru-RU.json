@@ -181,7 +181,10 @@
     "calico": "Трёхцветная",
     "tuxedo": "Кот-смокинг",
     "siamese": "Сиамский",
-    "dafeiyu": "🐳 BigFish"
+    "dafeiyu": "🐳 BigFish",
+    "claude": "🧡 Клод-тян",
+    "gpt": "🐉 GPT-тян",
+    "gemini": "✨ Джемини-тян"
   },
   "toast": {
     "checking": "🔍 Проверка обновлений...",

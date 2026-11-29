@@ -241,6 +241,10 @@ pub fn sanitize_cat_id(raw: &str) -> String {
     }
 }
 
+pub fn is_anime_sprite_skin(id: &str) -> bool {
+    matches!(id, "dafeiyu" | "claude" | "gpt" | "gemini")
+}
+
 pub fn builtin_cats() -> Vec<CatSkinConfig> {
     vec![
         CatSkinConfig {
@@ -542,6 +546,54 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             arm_crease_color: None,
             accent_color: Some("#5cc8ff".to_string()),
             accent_side_color: Some("#2563eb".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "claude".to_string(),
+            name: "Claude娘".to_string(),
+            emoji: Some("🧡".to_string()),
+            builtin: true,
+            fur_color: "#e8a33d".to_string(),
+            fur_secondary_color: Some("#c26d1d".to_string()),
+            outline_color: Some("#4a2d1b".to_string()),
+            pattern: Some("solid".to_string()),
+            eye_color_top: "#d97706".to_string(),
+            eye_color_bottom: Some("#f6c478".to_string()),
+            blush_color: Some("#f49282".to_string()),
+            accent_color: Some("#e8a33d".to_string()),
+            accent_side_color: Some("#b87318".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "gpt".to_string(),
+            name: "GPT娘".to_string(),
+            emoji: Some("🐉".to_string()),
+            builtin: true,
+            fur_color: "#f4f6fc".to_string(),
+            fur_secondary_color: Some("#d9dff5".to_string()),
+            outline_color: Some("#4d5678".to_string()),
+            pattern: Some("solid".to_string()),
+            eye_color_top: "#8ec5ff".to_string(),
+            eye_color_bottom: Some("#c6d6ff".to_string()),
+            blush_color: Some("#f4a6b8".to_string()),
+            accent_color: Some("#8ec5ff".to_string()),
+            accent_side_color: Some("#4f8ee6".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "gemini".to_string(),
+            name: "Gemini娘".to_string(),
+            emoji: Some("✨".to_string()),
+            builtin: true,
+            fur_color: "#7c5ce6".to_string(),
+            fur_secondary_color: Some("#c47cff".to_string()),
+            outline_color: Some("#2f2354".to_string()),
+            pattern: Some("solid".to_string()),
+            eye_color_top: "#e11d74".to_string(),
+            eye_color_bottom: Some("#f59e0b".to_string()),
+            blush_color: Some("#ff8cb8".to_string()),
+            accent_color: Some("#a87dff".to_string()),
+            accent_side_color: Some("#6d42d8".to_string()),
             ..Default::default()
         },
     ]

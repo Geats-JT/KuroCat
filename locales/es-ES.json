@@ -181,7 +181,10 @@
     "calico": "Calicó",
     "tuxedo": "Gato Esmoquin",
     "siamese": "Siamés",
-    "dafeiyu": "🐳 BigFish"
+    "dafeiyu": "🐳 BigFish",
+    "claude": "🧡 Claude-chan",
+    "gpt": "🐉 GPT-chan",
+    "gemini": "✨ Gemini-chan"
   },
   "toast": {
     "checking": "🔍 Buscando actualizaciones...",

@@ -181,7 +181,10 @@
     "calico": "Tricolor",
     "tuxedo": "Frajola",
     "siamese": "Siamês",
-    "dafeiyu": "🐳 BigFish"
+    "dafeiyu": "🐳 BigFish",
+    "claude": "🧡 Claude-chan",
+    "gpt": "🐉 GPT-chan",
+    "gemini": "✨ Gemini-chan"
   },
   "toast": {
     "checking": "🔍 Verificando atualizações...",

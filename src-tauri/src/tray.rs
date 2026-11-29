@@ -224,7 +224,9 @@ fn build_breed_submenu(
 pub fn sync_checkmarks(s: &AppSettings) {
     if let Ok(guard) = active_handles().lock() {
         if let Some(h) = guard.as_ref() {
-            let _ = h.feed_treat.set_enabled(s.cat_breed != "dafeiyu");
+            let _ = h
+                .feed_treat
+                .set_enabled(!crate::cats::is_anime_sprite_skin(&s.cat_breed));
             let _ = h.click_through.set_checked(s.click_through_locked);
             let _ = h.key_bubbles.set_checked(s.show_key_bubbles);
             let _ = h.privacy_guard.set_checked(s.privacy_password_guard);
@@ -316,7 +318,7 @@ fn build_tray_menu(
         app,
         "feed_treat",
         t(lang, "tray.feed_treat"),
-        initial.cat_breed != "dafeiyu",
+        !crate::cats::is_anime_sprite_skin(&initial.cat_breed),
         None::<&str>,
     )?;
     let toggle_show = MenuItem::with_id(app, "toggle_show", t(lang, "tray.toggle_show"), true, None::<&str>)?;

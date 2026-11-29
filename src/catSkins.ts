@@ -358,6 +358,22 @@ export function resolveCustomSkin(raw: CatSkinConfig): ResolvedSkin {
   };
 }
 
+export type CrossPetId = 'claude' | 'gpt' | 'gemini';
+
+export function isCrossPetId(id?: string | null): id is CrossPetId {
+  return id === 'claude' || id === 'gpt' || id === 'gemini';
+}
+
+export function isAnimeSpriteSkinId(id?: string | null): boolean {
+  return id === 'dafeiyu' || isCrossPetId(id);
+}
+
+export const CROSSPET_ACCENTS: Record<CrossPetId, { top: string; side: string }> = {
+  claude: { top: '#e8a33d', side: '#b87318' },
+  gpt: { top: '#8ec5ff', side: '#4f8ee6' },
+  gemini: { top: '#a87dff', side: '#6d42d8' },
+};
+
 export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
   {
     id: 'black',
@@ -388,5 +404,35 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
     eyeColorTop: '#2563eb',
     accentColor: '#5cc8ff',
     accentSideColor: '#2563eb',
+  },
+  {
+    id: 'claude',
+    name: 'Claude娘',
+    emoji: '🧡',
+    builtin: true,
+    furColor: '#e8a33d',
+    eyeColorTop: '#d97706',
+    accentColor: '#e8a33d',
+    accentSideColor: '#b87318',
+  },
+  {
+    id: 'gpt',
+    name: 'GPT娘',
+    emoji: '🐉',
+    builtin: true,
+    furColor: '#f4f6fc',
+    eyeColorTop: '#8ec5ff',
+    accentColor: '#8ec5ff',
+    accentSideColor: '#4f8ee6',
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini娘',
+    emoji: '✨',
+    builtin: true,
+    furColor: '#7c5ce6',
+    eyeColorTop: '#a87dff',
+    accentColor: '#a87dff',
+    accentSideColor: '#6d42d8',
   },
 ];

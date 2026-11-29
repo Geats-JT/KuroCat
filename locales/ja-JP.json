@@ -181,7 +181,10 @@
     "calico": "三毛猫",
     "tuxedo": "ハチワレ",
     "siamese": "シャム猫",
-    "dafeiyu": "🐳 クジラ娘"
+    "dafeiyu": "🐳 クジラ娘",
+    "claude": "🧡 Claude娘",
+    "gpt": "🐉 GPT娘",
+    "gemini": "✨ Gemini娘"
   },
   "toast": {
     "checking": "🔍 アップデートを確認中...",
