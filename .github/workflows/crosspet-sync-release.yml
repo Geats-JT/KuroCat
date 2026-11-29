@@ -1,0 +1,230 @@
+name: Sync Upstream & Build CrossPet Edition
+
+on:
+  schedule:
+    # Check upstream qianyiai/KuroCat for new releases every 6 hours
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force build & publish Windows release for current crosspet branch even if already released'
+        type: boolean
+        default: false
+      upstream_tag:
+        description: 'Optional specific upstream tag to merge (leave empty to auto-detect latest v* tag)'
+        type: string
+        default: ''
+
+concurrency:
+  group: crosspet-sync-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.sync.outputs.should_build }}
+      release_tag: ${{ steps.sync.outputs.release_tag }}
+      version: ${{ steps.sync.outputs.version }}
+      upstream_tag: ${{ steps.sync.outputs.upstream_tag }}
+      build_ref: ${{ steps.sync.outputs.build_ref }}
+    steps:
+      - name: Checkout crosspet branch
+        uses: actions/checkout@v4
+        with:
+          ref: crosspet
+          fetch-depth: 0
+
+      - name: Sync upstream qianyiai/KuroCat and check for new release
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/qianyiai/KuroCat.git || git remote set-url upstream https://github.com/qianyiai/KuroCat.git
+          git fetch upstream main --tags --force
+
+          # Pick latest stable vX.Y.Z tag from upstream
+          if [[ -n "$INPUT_TAG" ]]; then
+            UPSTREAM_TAG="$INPUT_TAG"
+          else
+            UPSTREAM_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+          fi
+          UPSTREAM_VER="${UPSTREAM_TAG#v}"
+          CURRENT_VER=$(node -p "require('./package.json').version")
+
+          echo "Current crosspet version: $CURRENT_VER"
+          echo "Latest upstream tag:      $UPSTREAM_TAG (version $UPSTREAM_VER)"
+
+          TARGET_VER="$CURRENT_VER"
+          TARGET_TAG="v${CURRENT_VER}-crosspet"
+          MERGED="false"
+
+          # Check if upstream tag commit is already an ancestor of HEAD
+          if git merge-base --is-ancestor "refs/tags/${UPSTREAM_TAG}^{commit}" HEAD; then
+            echo "Upstream $UPSTREAM_TAG is already merged into crosspet."
+          else
+            echo "Merging upstream $UPSTREAM_TAG into crosspet..."
+            set +e
+            git merge --no-commit --no-ff "refs/tags/${UPSTREAM_TAG}"
+            MERGE_RC=$?
+            set -e
+
+            if [[ $MERGE_RC -ne 0 ]]; then
+              CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+              # Auto-resolve workflow files to keep our custom workflow untouched (GITHUB_TOKEN cannot modify workflows)
+              NON_WF_CONFLICTS=""
+              for f in $CONFLICTS; do
+                if [[ "$f" == .github/workflows/* ]]; then
+                  git checkout --ours -- "$f"
+                  git add "$f"
+                else
+                  NON_WF_CONFLICTS="${NON_WF_CONFLICTS}\n- \`${f}\`"
+                fi
+              done
+
+              if [[ -n "$NON_WF_CONFLICTS" ]]; then
+                echo "::warning::Merge conflict detected while merging $UPSTREAM_TAG!"
+                git merge --abort || true
+                ISSUE_TITLE="[Auto-Sync] 上游 ${UPSTREAM_TAG} 自动合并冲突，需要手动处理"
+                ISSUE_BODY=$(printf "自动同步上游 \`qianyiai/KuroCat\` 新版本 **%s** 到 \`crosspet\` 分支时检测到代码冲突，已安全中止合并（不会影响现有版本）。\n\n### 冲突文件%b\n\n### 解决方式\n在本地仓库执行 \`git fetch upstream && git merge %s\` 解决冲突并推送到 \`crosspet\` 分支，然后手动运行 **Sync Upstream & Build CrossPet Edition** 工作流（勾选 \`force_build\`）即可。" "$UPSTREAM_TAG" "$NON_WF_CONFLICTS" "$UPSTREAM_TAG")
+                EXISTING=$(gh issue list --state open --search "$ISSUE_TITLE in:title" --json number --jq '.[0].number // empty')
+                if [[ -z "$EXISTING" ]]; then
+                  gh issue create --title "$ISSUE_TITLE" --body "$ISSUE_BODY"
+                else
+                  gh issue comment "$EXISTING" --body "再次检查上游 **${UPSTREAM_TAG}** 时仍存在上述合并冲突。"
+                fi
+                echo "should_build=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+
+            # Always preserve our custom .github/workflows/ so GITHUB_TOKEN can push cleanly
+            git checkout HEAD -- .github/workflows/ || true
+            # Verify updater.rs still points to this fork (never upstream official binaries)
+            if ! grep -q "Geats-JT/KuroCat" src-tauri/src/updater.rs; then
+              echo "::error::updater.rs lost Geats-JT/KuroCat fork guard during merge; aborting!"
+              git merge --abort || true
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            git commit -m "chore(sync): merge upstream ${UPSTREAM_TAG} into crosspet"
+            git push origin crosspet
+            TARGET_VER=$(node -p "require('./package.json').version")
+            TARGET_TAG="v${TARGET_VER}-crosspet"
+            MERGED="true"
+            echo "Merged & pushed $UPSTREAM_TAG -> new version $TARGET_VER ($TARGET_TAG)"
+          fi
+
+          # Check if release already exists on Geats-JT/KuroCat
+          RELEASE_EXISTS="false"
+          if gh release view "$TARGET_TAG" >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          fi
+
+          if [[ "$MERGED" == "true" || "$RELEASE_EXISTS" == "false" || "$FORCE_BUILD" == "true" ]]; then
+            echo "Triggering Windows build for $TARGET_TAG"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
+            echo "version=$TARGET_VER" >> "$GITHUB_OUTPUT"
+            echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+            echo "build_ref=crosspet" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $TARGET_TAG already exists and force_build is false. Skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    needs: sync-upstream
+    if: ${{ needs.sync-upstream.outputs.should_build == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout merged crosspet branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync-upstream.outputs.build_ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build KuroCat CrossPet Edition (Windows x64 NSIS + Portable)
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Package & verify Windows release assets
+        shell: pwsh
+        env:
+          VER: ${{ needs.sync-upstream.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS setup installer not found!" }
+          $exe = Get-Item "src-tauri/target/release/KuroCat.exe"
+
+          $setupOut = "KuroCat-$($env:VER)-crosspet-x64-setup.exe"
+          $portableOut = "KuroCat-$($env:VER)-crosspet-windows-x64.exe"
+          Copy-Item $nsis.FullName $setupOut -Force
+          Copy-Item $exe.FullName $portableOut -Force
+
+          # Quick MCP stdio smoke test on built binary
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = (Resolve-Path $portableOut).Path
+          $psi.Arguments = '--mcp'
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $p = [System.Diagnostics.Process]::Start($psi)
+          $p.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}')
+          $p.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_cats","arguments":{}}}')
+          $p.StandardInput.Close()
+          $out = $p.StandardOutput.ReadToEnd()
+          $p.WaitForExit(10000) | Out-Null
+          if ($p.ExitCode -ne 0 -or -not ($out -match 'claude' -and $out -match 'gpt' -and $out -match 'gemini')) {
+            throw "MCP smoke test failed (exit=$($p.ExitCode))!"
+          }
+          Write-Output "MCP smoke test passed! Assets ready:"
+          Get-Item $setupOut, $portableOut | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.sync-upstream.outputs.release_tag }}
+          name: KuroCat ${{ needs.sync-upstream.outputs.release_tag }} (CrossPet Edition)
+          draft: false
+          prerelease: false
+          make_latest: true
+          body: |
+            ## KuroCat CrossPet Edition (`${{ needs.sync-upstream.outputs.release_tag }}`)
+
+            基于上游 `qianyiai/KuroCat` **${{ needs.sync-upstream.outputs.upstream_tag }}** 自动同步并保留全部自定义扩展：
+
+            - 🧡 **Claude 娘** / 🐉 **GPT 娘** / ✨ **Gemini 娘**（像素级锁定表情 + 刘海遮罩 Live2D 眼动 + 实时双臂键盘鼠标同步 + 羽毛笔/龙尾/星光猫尾）
+            - 🎬 30 套闲置自主小剧场 & AI 伴侣状态原画（抱 Clawd、反重力漂浮、画板、喝茶/冰咖啡、哼歌、伸懒腰、打哈欠、思考/提问/胜利/慌张）
+            - 💬 原版角色性格微气泡台词
+            - 🔒 内置更新源已绑定至 `Geats-JT/KuroCat`，在软件内一键检查更新即可无损升级，不再丢失自定义角色。
+          files: |
+            KuroCat-*-crosspet-x64-setup.exe
+            KuroCat-*-crosspet-windows-x64.exe
