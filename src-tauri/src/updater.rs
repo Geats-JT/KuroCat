@@ -3,14 +3,15 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
-const OFFICIAL_API_LATEST: &str = "https://kurocat.org/releases/latest.json";
-const QIANYI_API_LATEST: &str = "https://qianyi.one/kurocat/releases/latest.json";
-const REPO_API_LATEST: &str = "https://api.github.com/repos/qianyiai/KuroCat/releases/latest";
-const REPO_RELEASES_PAGE: &str = "https://github.com/qianyiai/KuroCat/releases/latest";
+// Custom CrossPet fork release channel: only checks & installs releases built from Geats-JT/KuroCat
+// so official upstream updates can never wipe out built-in Claude/GPT/Gemini characters.
+const FORK_DOWNLOAD_PREFIX: &str = "https://github.com/Geats-JT/KuroCat/releases/download/";
+const REPO_API_LATEST: &str = "https://api.github.com/repos/Geats-JT/KuroCat/releases/latest";
+const REPO_RELEASES_PAGE: &str = "https://github.com/Geats-JT/KuroCat/releases/latest";
 
-const BG_UPDATE_INITIAL_DELAY_SECS: u64 = 8;
-const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
-const BG_UPDATE_JITTER_SECS: u64 = 3 * 60;
+const BG_UPDATE_INITIAL_DELAY_SECS: u64 = 12;
+const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 60 * 60;
+const BG_UPDATE_JITTER_SECS: u64 = 5 * 60;
 const BG_UPDATE_SLEEP_STEP_SECS: u64 = 60;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -628,19 +629,9 @@ fn fetch_json_from_url(url: &str, accept: Option<&str>, timeout_ms: i32) -> Resu
 
 #[cfg(windows)]
 fn fetch_latest_release_json() -> Result<String, String> {
-    // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
-    let hdrs = Some("Accept: application/json\r\nCache-Control: no-cache\r\n");
-    for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        if let Ok(text) = fetch_json_from_url(url, hdrs, 8_000) {
-            if serde_json::from_str::<GhRelease>(&text).is_ok() {
-                return Ok(text);
-            }
-        }
-    }
-    // Fallback: official GitHub Releases API
     fetch_json_from_url(
         REPO_API_LATEST,
-        Some("Accept: application/vnd.github+json\r\n"),
+        Some("Accept: application/vnd.github+json\r\nCache-Control: no-cache\r\n"),
         20_000,
     )
 }
@@ -690,15 +681,6 @@ fn fetch_json_from_url(url: &str, accept: &str, connect_secs: &str, max_secs: &s
 
 #[cfg(not(windows))]
 fn fetch_latest_release_json() -> Result<String, String> {
-    // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
-    for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        if let Ok(text) = fetch_json_from_url(url, "Accept: application/json", "5", "9") {
-            if serde_json::from_str::<GhRelease>(&text).is_ok() {
-                return Ok(text);
-            }
-        }
-    }
-    // Fallback: official GitHub Releases API
     fetch_json_from_url(REPO_API_LATEST, "Accept: application/vnd.github+json", "10", "20")
 }
 
@@ -712,23 +694,24 @@ pub fn check_latest_update() -> Result<UpdateInfo, String> {
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_string();
-    let _upstream_newer = is_newer_version(&latest_clean, CURRENT_VERSION);
+    let has_update = is_newer_version(&latest_clean, CURRENT_VERSION);
+    let install_kind = detect_install_kind();
+    let asset = select_asset(&rel.assets, install_kind)
+        .filter(|a| a.browser_download_url.starts_with(FORK_DOWNLOAD_PREFIX));
 
-    // Custom CrossPet edition safeguard: never advertise official binary overwrites,
-    // which would wipe out custom built-in Claude/GPT/Gemini characters.
     let info = UpdateInfo {
-        current_version: format!("{}-crosspet", CURRENT_VERSION),
+        current_version: CURRENT_VERSION.to_string(),
         latest_version: latest_clean,
-        has_update: false,
+        has_update,
         release_url: rel
             .html_url
             .unwrap_or_else(|| REPO_RELEASES_PAGE.to_string()),
-        asset_name: None,
-        download_url: None,
-        asset_sha256: None,
-        asset_size: None,
-        install_kind: "custom-crosspet".to_string(),
-        notes_summary: "CrossPet 定制版已关闭官方自动覆盖更新以保护自定义角色".to_string(),
+        asset_name: asset.map(|a| a.name.clone()),
+        download_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_sha256: asset.and_then(|a| extract_sha256(&a.digest)),
+        asset_size: asset.and_then(|a| a.size),
+        install_kind: install_kind.to_string(),
+        notes_summary: summarize_notes(rel.body.as_deref()),
     };
     store_cached_update_info(&info);
     Ok(info)
@@ -1130,18 +1113,44 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
 }
 
 pub fn perform_update_install(app: &AppHandle, info: UpdateInfo) -> Result<(), String> {
-    // Defense-in-depth: block official installer overwrite on the custom CrossPet build.
-    let _ = (&install_windows_update, &detect_install_kind, &select_asset, &summarize_notes, &extract_sha256);
-    emit_progress(
-        app,
-        "up_to_date",
-        format!(
-            "当前为 CrossPet 定制版（基于 v{}），已禁用官方覆盖更新以保护 Claude/GPT/Gemini 角色",
-            CURRENT_VERSION
-        ),
-        Some(info),
-    );
-    Ok(())
+    if !info.has_update {
+        emit_progress(
+            app,
+            "up_to_date",
+            format!("已是最新版本 v{}", info.current_version),
+            Some(info),
+        );
+        return Ok(());
+    }
+
+    if let Some(url) = info.download_url.as_deref() {
+        if !url.starts_with(FORK_DOWNLOAD_PREFIX) {
+            return Err("已拦截非自定义 Fork 来源的更新包，以保护 CrossPet 角色".to_string());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        return install_windows_update(app, &info);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        return install_macos_update(app, &info);
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let target_url = info.download_url.as_deref().unwrap_or(&info.release_url);
+        open_url_in_browser(target_url);
+        emit_progress(
+            app,
+            "up_to_date",
+            format!("已在浏览器打开 v{} 安装包下载页", info.latest_version),
+            Some(info),
+        );
+        Ok(())
+    }
 }
 
 fn next_background_check_interval_secs(rng: &mut u64) -> u64 {
@@ -1179,14 +1188,35 @@ fn sleep_interval_with_wake_detect(target_secs: u64) {
     }
 }
 
-pub fn start_background_update_checker(_app: AppHandle) {
-    // Disabled on the custom CrossPet edition so background checks never prompt
-    // the user to overwrite their custom build with the stock official installer.
-    let _ = (
-        &next_background_check_interval_secs,
-        &should_notify_background_update,
-        &sleep_interval_with_wake_detect,
-    );
+pub fn start_background_update_checker(app: AppHandle) {
+    std::thread::spawn(move || {
+        // Gentle initial delay after launch so startup stays instant & quiet
+        std::thread::sleep(std::time::Duration::from_secs(BG_UPDATE_INITIAL_DELAY_SECS));
+        let mut rng = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            ^ ((std::process::id() as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+        let mut last_notified_ver: Option<String> = None;
+
+        loop {
+            if let Ok(info) = check_latest_update() {
+                if info.has_update
+                    && should_notify_background_update(&mut last_notified_ver, &info.latest_version)
+                {
+                    emit_progress(
+                        &app,
+                        "available",
+                        format!("发现 CrossPet 定制新版 v{}", info.latest_version),
+                        Some(info),
+                    );
+                }
+            }
+            // Re-check every ~60 minutes (55-65 min with jitter) against Geats-JT/KuroCat
+            let wait_secs = next_background_check_interval_secs(&mut rng);
+            sleep_interval_with_wake_detect(wait_secs);
+        }
+    });
 }
 
 #[cfg(test)]
