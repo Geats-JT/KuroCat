@@ -505,8 +505,20 @@ mod winhttp_client {
         WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
         WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
-        WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
     };
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct StreamResponse {
+        pub status_code: u32,
+        pub content_length: Option<u64>,
+    }
+
+    pub enum StreamEvent<'a> {
+        Headers(StreamResponse),
+        Chunk(&'a [u8]),
+    }
 
     struct Handle(*mut c_void);
 
@@ -534,6 +546,28 @@ mod winhttp_client {
         receive_timeout_ms: i32,
         mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
+        get_stream_events(
+            url,
+            user_agent,
+            extra_headers,
+            receive_timeout_ms,
+            |ev| match ev {
+                StreamEvent::Headers(_) => Ok(()),
+                StreamEvent::Chunk(chunk) => on_chunk(chunk),
+            },
+        )
+        .map(|_| ())
+    }
+
+    /// Variant of `get_stream` that delivers HTTP status code & `Content-Length` before
+    /// chunks, enabling integrity checks and HTTP `Range` resume on proxy drops.
+    pub fn get_stream_events(
+        url: &str,
+        user_agent: &str,
+        extra_headers: Option<&str>,
+        receive_timeout_ms: i32,
+        mut on_event: impl FnMut(StreamEvent<'_>) -> Result<(), String>,
+    ) -> Result<StreamResponse, String> {
         let (is_https, host, port, path) = parse_http_url(url)?;
         let ua_w = to_wide(user_agent);
 
@@ -654,6 +688,28 @@ mod winhttp_client {
             return Err(format!("服务器返回 HTTP {}", status_code));
         }
 
+        let mut content_len_u32: u32 = 0;
+        let mut content_len_sz = std::mem::size_of::<u32>() as u32;
+        let has_cl = unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                &mut content_len_u32 as *mut u32 as *mut c_void,
+                &mut content_len_sz,
+                null_mut(),
+            )
+        } != 0;
+        let meta = StreamResponse {
+            status_code,
+            content_length: if has_cl {
+                Some(content_len_u32 as u64)
+            } else {
+                None
+            },
+        };
+        on_event(StreamEvent::Headers(meta))?;
+
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             let mut available: u32 = 0;
@@ -683,12 +739,12 @@ mod winhttp_client {
                 if bytes_read == 0 {
                     break;
                 }
-                on_chunk(&buf[..bytes_read as usize])?;
+                on_event(StreamEvent::Chunk(&buf[..bytes_read as usize]))?;
                 remaining = remaining.saturating_sub(bytes_read as usize);
             }
         }
 
-        Ok(())
+        Ok(meta)
     }
 }
 
@@ -854,7 +910,12 @@ pub fn open_url_in_browser(url: &str) {
 }
 
 #[cfg(windows)]
-fn download_and_verify_windows(url: &str, dest: &PathBuf, expected_sha256: Option<&str>) -> Result<(), String> {
+fn download_and_verify_windows(
+    url: &str,
+    dest: &PathBuf,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<(), String> {
     use std::io::Write;
 
     let part_path = dest.with_extension("part");
@@ -865,22 +926,105 @@ fn download_and_verify_windows(url: &str, dest: &PathBuf, expected_sha256: Optio
     let ua = format!("KuroCat/{}", CURRENT_VERSION);
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
+    let mut target_total: Option<u64> = expected_size.filter(|&sz| sz > 0);
+    let mut last_err: Option<String> = None;
 
-    let download_res = winhttp_client::get_stream(url, &ua, None, 180_000, |chunk| {
-        file.write_all(chunk)
-            .map_err(|e| format!("写入安装包失败: {}", e))?;
-        hasher.update(chunk);
-        total_bytes += chunk.len() as u64;
-        Ok(())
-    });
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let range_hdr = if total_bytes > 0 {
+            Some(format!("Range: bytes={}-\r\n", total_bytes))
+        } else {
+            None
+        };
+        let mut attempt_bytes: u64 = 0;
+
+        let res = winhttp_client::get_stream_events(
+            url,
+            &ua,
+            range_hdr.as_deref(),
+            180_000,
+            |ev| match ev {
+                winhttp_client::StreamEvent::Headers(meta) => {
+                    if meta.status_code == 206 && total_bytes > 0 {
+                        if target_total.is_none() {
+                            if let Some(rem) = meta.content_length {
+                                target_total = Some(total_bytes.saturating_add(rem));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    // Server returned full 200 OK (first attempt or Range not honored): reset file & hasher cleanly.
+                    if total_bytes > 0 {
+                        file = std::fs::File::create(&part_path)
+                            .map_err(|e| format!("无法重置下载临时文件: {}", e))?;
+                        hasher = Sha256::new();
+                        total_bytes = 0;
+                    }
+                    if target_total.is_none() {
+                        target_total = meta.content_length.filter(|&sz| sz > 0);
+                    }
+                    Ok(())
+                }
+                winhttp_client::StreamEvent::Chunk(chunk) => {
+                    file.write_all(chunk)
+                        .map_err(|e| format!("写入安装包失败: {}", e))?;
+                    hasher.update(chunk);
+                    total_bytes += chunk.len() as u64;
+                    attempt_bytes += chunk.len() as u64;
+                    Ok(())
+                }
+            },
+        );
+
+        match res {
+            Ok(_) => {
+                if let Some(expected_len) = target_total {
+                    if total_bytes >= expected_len {
+                        last_err = None;
+                        break;
+                    }
+                    last_err = Some(format!(
+                        "下载被网络或代理中断（仅收到 {}/{} 字节），请重试或手动下载",
+                        total_bytes, expected_len
+                    ));
+                } else {
+                    last_err = None;
+                    break;
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                // If an error occurred without receiving any bytes on a Range request, reset to full download next attempt.
+                if attempt_bytes == 0 && total_bytes > 0 && attempt == MAX_ATTEMPTS - 1 {
+                    if let Ok(fresh) = std::fs::File::create(&part_path) {
+                        file = fresh;
+                        hasher = Sha256::new();
+                        total_bytes = 0;
+                    }
+                }
+            }
+        }
+
+        if attempt < MAX_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+    }
 
     drop(file);
-    if let Err(err) = download_res {
+    if let Some(err) = last_err {
         let _ = std::fs::remove_file(&part_path);
         return Err(err);
     }
 
-    if total_bytes < 500_000 {
+    if let Some(expected_len) = target_total {
+        if total_bytes != expected_len {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!(
+                "下载文件大小不匹配（收到 {}/{} 字节），请重试",
+                total_bytes, expected_len
+            ));
+        }
+    } else if total_bytes < 500_000 {
         let _ = std::fs::remove_file(&part_path);
         return Err("下载文件不完整".to_string());
     }
@@ -973,7 +1117,7 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
     let safe_name = asset_name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
     let target_file = temp_dir.join(safe_name);
 
-    download_and_verify_windows(url, &target_file, info.asset_sha256.as_deref())?;
+    download_and_verify_windows(url, &target_file, info.asset_sha256.as_deref(), info.asset_size)?;
 
     emit_progress(
         app,
