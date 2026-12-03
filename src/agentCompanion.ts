@@ -1,4 +1,5 @@
 import { catAudio } from './audio';
+import { resolveDisplayLabel } from './agentCompanionLabel';
 
 export type AgentStatusKind = 'working' | 'thinking' | 'waiting' | 'done' | 'error' | 'idle';
 export type AgentActionKind =
@@ -47,19 +48,31 @@ export interface AgentCompanionTarget {
   setAgentStatus?(status: AgentStatusKind): void;
 }
 
-// Natural coding keystroke VKs (home-row letters, symbols, space, enter, backspace)
-const CODING_VKS: readonly number[] = [
-  0x41, 0x43, 0x44, 0x45, 0x46, 0x47, 0x49, 0x4c, 0x4d, 0x4e,
-  0x4f, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x20,
-  0x20, 0x0d, 0x08, 0xbc, 0xbe,
+// Full-keyboard coding key pools split by left/right paw for natural randomized alternation
+const LEFT_CODING_VKS: readonly number[] = [
+  // Home / core letters (weighted higher)
+  0x41, 0x53, 0x44, 0x46, 0x47, 0x45, 0x52, 0x54, 0x43, 0x56,
+  0x41, 0x53, 0x44, 0x46, 0x45, 0x52, 0x54,
+  // Outer left letters & numbers
+  0x51, 0x57, 0x5a, 0x58, 0x42,
+  0x31, 0x32, 0x33, 0x34, 0x35,
+];
+
+const RIGHT_CODING_VKS: readonly number[] = [
+  // Home / core letters (weighted higher)
+  0x48, 0x4a, 0x4b, 0x4c, 0x49, 0x4f, 0x50, 0x55, 0x4e, 0x4d, 0x59,
+  0x49, 0x4c, 0x4e, 0x4f, 0x50, 0x55,
+  // Code punctuation & numbers (- = [ ] ; ' , . / 6-0)
+  0xba, 0xbc, 0xbe, 0xbf, 0xdb, 0xdd, 0xde, 0xbd, 0xbb,
+  0x36, 0x37, 0x38, 0x39, 0x30,
 ];
 
 type BubbleTone = 'working' | 'thinking' | 'waiting' | 'done' | 'error' | 'info';
 
 interface SessionBubble {
-  el: HTMLDivElement;
   key: string;
   label: string;
+  text: string;
   tone: BubbleTone;
   status: AgentStatusKind;
   autoType: boolean;
@@ -71,25 +84,59 @@ interface SessionGuard {
   doneAt: number;
 }
 
-/** Detect opaque hex/UUID/thread identifiers so bubbles display a clean client name instead of raw IDs. */
-function isOpaqueSessionId(raw: string): boolean {
-  const s = raw.trim();
-  if (!s) return true;
-  if (/^dsh:/i.test(s)) return true;
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
-  if (/^[0-9a-f_-]{14,}$/i.test(s)) return true;
-  if (/^(sess|session|thread|conv|turn|task|t)[_-]?[0-9a-f]{4,}$/i.test(s)) return true;
-  return false;
+export interface AgentBubbleAnchorInput {
+  stageHeight: number;
+  peekEdge: 'none' | 'left' | 'right';
+  is3D: boolean;
+  keyboardLayout: string;
+  headphonesOn: boolean;
+  catBreed: string;
 }
 
-function resolveDisplayLabel(session: string | undefined, source: string | undefined, key: string): string {
-  const cleanSession = session?.trim() || '';
-  const cleanSource = source?.trim() || '';
-  if (cleanSession && !isOpaqueSessionId(cleanSession)) {
-    return cleanSession;
+export interface AgentBubbleAnchorResult {
+  /** Desired CSS `bottom` distance from the window bottom edge so the lowest bubble hugs right above the cat. */
+  desiredBottomPx: number;
+  /** Space already available inside the un-extended pet stage above the bottom-most bubble anchor. */
+  builtInHeadroomPx: number;
+}
+
+/**
+ * Computes the vertical bottom-anchor for the upward-stacking agent bubble container.
+ * - Normal seated mode: clears ears / gaming headset / Dafeiyu top contour closely without covering the pet.
+ * - Edge-peek mode (`left` / `right`): drops right onto the peeking head's upper contour (`ry ≈ 0.30–0.34`)
+ *   so status pills hug the peeking pet instead of floating far away at the top center.
+ */
+export function computeAgentBubbleAnchor(input: AgentBubbleAnchorInput): AgentBubbleAnchorResult {
+  const stageH = Math.max(1, input.stageHeight);
+  const topMargin = 6;
+  const gapAbovePet = Math.max(4, Math.min(7, Math.round(stageH * 0.014)));
+  const isDafeiyu =
+    input.catBreed === 'dafeiyu' ||
+    input.catBreed === 'claude' ||
+    input.catBreed === 'gpt' ||
+    input.catBreed === 'gemini';
+  const layout = input.keyboardLayout;
+
+  let headTopFrac: number;
+  if (input.peekEdge === 'left' || input.peekEdge === 'right') {
+    headTopFrac = isDafeiyu ? 0.285 : 0.275;
+  } else if (isDafeiyu) {
+    headTopFrac = layout === '108' ? 0.195 : layout === '98' ? 0.205 : 0.215;
+  } else if (input.is3D) {
+    if (layout === '108') headTopFrac = input.headphonesOn ? 0.185 : 0.208;
+    else if (layout === '98') headTopFrac = input.headphonesOn ? 0.159 : 0.184;
+    else headTopFrac = input.headphonesOn ? 0.134 : 0.162;
+  } else {
+    if (layout === '108') headTopFrac = input.headphonesOn ? 0.112 : 0.145;
+    else if (layout === '98') headTopFrac = input.headphonesOn ? 0.128 : 0.164;
+    else headTopFrac = input.headphonesOn ? 0.146 : 0.186;
   }
-  if (cleanSource) return cleanSource;
-  return isOpaqueSessionId(key) ? 'AI' : key;
+
+  const anchorTopPx = Math.max(topMargin, Math.round(stageH * headTopFrac) - gapAbovePet);
+  return {
+    desiredBottomPx: Math.max(0, Math.round(stageH - anchorTopPx)),
+    builtInHeadroomPx: Math.max(0, anchorTopPx - topMargin),
+  };
 }
 
 export interface AgentCompanionOptions {
@@ -97,6 +144,9 @@ export interface AgentCompanionOptions {
   getTarget: () => AgentCompanionTarget | null;
   is3DTarget: () => boolean;
   allowSound: () => boolean;
+  /** Returns true when pet is busy in an exclusive activity (e.g. fishing / treat feeding) — keeps status bubble visible while pausing virtual typing & disruptive pet actions. */
+  isTypingBlocked?: () => boolean;
+  onLayoutChange?: () => void;
 }
 
 export class AgentCompanionController {
@@ -104,21 +154,31 @@ export class AgentCompanionController {
   private readonly getTarget: () => AgentCompanionTarget | null;
   private readonly is3DTarget: () => boolean;
   private readonly allowSound: () => boolean;
+  private readonly isTypingBlocked?: () => boolean;
+  private readonly onLayoutChange?: () => void;
 
   private activeStatus: AgentStatusKind = 'idle';
   private privacyPaused = false;
-  /** Per-session stacked bubbles; Map preserves insertion order = top-to-bottom stack order. */
+  /** Per-session live state; Map preserves insertion order for deterministic grouped stacking. */
   private readonly bubbles = new Map<string, SessionBubble>();
+  /** One DOM pill per unique (tone, label, text) group so identical sessions merge cleanly (e.g. "Antigravity ×4 · ..."). */
+  private readonly groupEls = new Map<string, HTMLDivElement>();
   /** Per-session ordering & post-done race guard (#128). */
   private readonly sessionGuards = new Map<string, SessionGuard>();
-  /** Cap concurrent on-screen bubbles so multi-session stacks never clutter the pet. */
+  /** Cap distinct on-screen bubble groups so multi-session stacks never clutter the pet. */
   private static readonly MAX_BUBBLES = 4;
+  /** Cap tracked live sessions so identical sessions still count accurately up to ×12. */
+  private static readonly MAX_SESSIONS = 12;
   private autoTyping = false;
   private realUserInputUntil = 0;
   private typeTimer: number | null = null;
   private releaseTimers = new Set<number>();
   private heldVirtualVks = new Set<number>();
   private burstRemaining = 0;
+  private burstMinDelayMs = 75;
+  private burstSpanDelayMs = 90;
+  private lastHand: 'L' | 'R' = 'L';
+  private lastVirtualVk = 0;
   private lastSoundAt = 0;
 
   constructor(opts: AgentCompanionOptions) {
@@ -126,6 +186,13 @@ export class AgentCompanionController {
     this.getTarget = opts.getTarget;
     this.is3DTarget = opts.is3DTarget;
     this.allowSound = opts.allowSound;
+    this.isTypingBlocked = opts.isTypingBlocked;
+    this.onLayoutChange = opts.onLayoutChange;
+  }
+
+  /** Re-sync synthetic typing immediately when entering/leaving fishing or treat feeding. */
+  public syncExternalActivityState(): void {
+    this.syncTyping();
   }
 
   public setPrivacyMode(active: boolean): void {
@@ -142,6 +209,7 @@ export class AgentCompanionController {
       }
       this.syncTyping();
     }
+    this.onLayoutChange?.();
   }
 
   /** Pause synthetic coding keystrokes briefly so the user's real keyboard/mouse always wins. */
@@ -191,7 +259,8 @@ export class AgentCompanionController {
       guard.lastTs = evTs;
     }
 
-    const target = this.privacyPaused ? null : this.getTarget();
+    const typingBlocked = Boolean(this.isTypingBlocked?.());
+    const target = this.privacyPaused || typingBlocked ? null : this.getTarget();
     const is3d = this.is3DTarget();
     const ttl = Math.max(1200, Math.min(300_000, ev.ttlMs ?? 6500));
 
@@ -391,11 +460,61 @@ export class AgentCompanionController {
     catAudio.playAgentNotice(kind);
   }
 
+  private resetTypingBurst(): void {
+    this.burstRemaining = 3 + Math.floor(Math.random() * 11);
+    const speedRoll = Math.random();
+    if (speedRoll < 0.35) {
+      // Fast inspired coding flurry
+      this.burstMinDelayMs = 52;
+      this.burstSpanDelayMs = 56;
+    } else if (speedRoll < 0.8) {
+      // Steady natural typing cadence
+      this.burstMinDelayMs = 80;
+      this.burstSpanDelayMs = 82;
+    } else {
+      // Deliberate / careful editing cadence
+      this.burstMinDelayMs = 135;
+      this.burstSpanDelayMs = 95;
+    }
+  }
+
+  private pickNextCodingVk(endOfBurst: boolean): number {
+    if (endOfBurst && Math.random() < 0.32 && !this.heldVirtualVks.has(0x0d)) {
+      this.lastVirtualVk = 0x0d;
+      return 0x0d;
+    }
+    const actionRoll = Math.random();
+    if (actionRoll < 0.08 && this.lastVirtualVk !== 0x20 && !this.heldVirtualVks.has(0x20)) {
+      this.lastVirtualVk = 0x20;
+      return 0x20;
+    }
+    if (actionRoll >= 0.08 && actionRoll < 0.115 && !this.heldVirtualVks.has(0x08)) {
+      this.lastVirtualVk = 0x08;
+      return 0x08;
+    }
+    const nextHand: 'L' | 'R' =
+      Math.random() < 0.68 ? (this.lastHand === 'L' ? 'R' : 'L') : this.lastHand;
+    const pool = nextHand === 'L' ? LEFT_CODING_VKS : RIGHT_CODING_VKS;
+    const allowRepeat = Math.random() < 0.04;
+    let chosen = pool[Math.floor(Math.random() * pool.length)];
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const candidate = pool[Math.floor(Math.random() * pool.length)];
+      if (!this.heldVirtualVks.has(candidate) && (allowRepeat || candidate !== this.lastVirtualVk)) {
+        chosen = candidate;
+        break;
+      }
+    }
+    this.lastHand = nextHand;
+    this.lastVirtualVk = chosen;
+    return chosen;
+  }
+
   private startAutoTyping(): void {
     if (this.autoTyping) return;
     this.autoTyping = true;
-    this.burstRemaining = 5 + Math.floor(Math.random() * 7);
-    this.scheduleNextVirtualKey(40);
+    this.lastHand = Math.random() < 0.5 ? 'L' : 'R';
+    this.resetTypingBurst();
+    this.scheduleNextVirtualKey(40 + Math.floor(Math.random() * 80));
   }
 
   private stopAutoTyping(): void {
@@ -429,17 +548,18 @@ export class AgentCompanionController {
       if (!this.autoTyping) return;
 
       const now = performance.now();
-      if (this.privacyPaused || now < this.realUserInputUntil) {
+      if (this.privacyPaused || this.isTypingBlocked?.() || now < this.realUserInputUntil) {
         this.scheduleNextVirtualKey(260);
         return;
       }
 
+      const endOfBurst = this.burstRemaining <= 1;
       const target = this.getTarget();
       if (target) {
-        const vk = CODING_VKS[Math.floor(Math.random() * CODING_VKS.length)];
+        const vk = this.pickNextCodingVk(endOfBurst);
         target.onKeyDown(vk, false);
         this.heldVirtualVks.add(vk);
-        const holdMs = 55 + Math.floor(Math.random() * 55);
+        const holdMs = 42 + Math.floor(Math.random() * 73);
         const rid = window.setTimeout(() => {
           this.releaseTimers.delete(rid);
           if (this.heldVirtualVks.delete(vk)) {
@@ -451,30 +571,35 @@ export class AgentCompanionController {
 
       this.burstRemaining -= 1;
       if (this.burstRemaining <= 0) {
-        this.burstRemaining = 5 + Math.floor(Math.random() * 8);
-        this.scheduleNextVirtualKey(260 + Math.floor(Math.random() * 340));
+        this.resetTypingBurst();
+        const pauseMs =
+          Math.random() < 0.16
+            ? 950 + Math.floor(Math.random() * 800)
+            : 200 + Math.floor(Math.random() * 580);
+        this.scheduleNextVirtualKey(pauseMs);
       } else {
-        this.scheduleNextVirtualKey(75 + Math.floor(Math.random() * 105));
+        this.scheduleNextVirtualKey(
+          this.burstMinDelayMs + Math.floor(Math.random() * this.burstSpanDelayMs),
+        );
       }
     }, delayMs);
   }
 
-  /** Reconcile orphan DOM bubble nodes that are no longer tracked in `this.bubbles`. */
+  /** Reconcile orphan DOM bubble nodes that are no longer tracked in `this.groupEls`. */
   private pruneOrphans(): void {
     const host = this.bubbleEl;
     if (!host) return;
-    const live = new Set<HTMLElement>();
-    for (const entry of this.bubbles.values()) live.add(entry.el);
+    const live = new Set<HTMLElement>(this.groupEls.values());
     for (const el of Array.from(host.querySelectorAll<HTMLElement>('.agent-bubble'))) {
       if (!live.has(el) && !el.classList.contains('leaving')) el.remove();
     }
   }
 
-  private createBubbleEl(key: string): HTMLDivElement {
+  private createBubbleEl(groupKey: string): HTMLDivElement {
     const el = document.createElement('div');
     el.className = 'agent-bubble';
     el.dataset.tone = 'info';
-    el.dataset.session = key;
+    el.dataset.session = groupKey;
     const text = document.createElement('span');
     text.className = 'agent-bubble-text';
     el.append(text);
@@ -482,7 +607,7 @@ export class AgentCompanionController {
   }
 
   private enforceCap(keepKey: string): void {
-    const max = AgentCompanionController.MAX_BUBBLES;
+    const max = AgentCompanionController.MAX_SESSIONS;
     while (this.bubbles.size > max) {
       const oldest = this.bubbles.keys().next().value as string | undefined;
       if (!oldest || oldest === keepKey) break;
@@ -502,6 +627,91 @@ export class AgentCompanionController {
     }, ttl);
   }
 
+  private renderGroupedBubbles(animateRemoved: boolean): void {
+    const host = this.bubbleEl;
+    if (!host) return;
+    this.pruneOrphans();
+
+    const groups = new Map<
+      string,
+      { groupKey: string; label: string; text: string; tone: BubbleTone; count: number }
+    >();
+    for (const b of this.bubbles.values()) {
+      const groupKey = `${b.tone}\0${b.label}\0${b.text}`;
+      const prev = groups.get(groupKey);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        groups.set(groupKey, {
+          groupKey,
+          label: b.label,
+          text: b.text,
+          tone: b.tone,
+          count: 1,
+        });
+      }
+    }
+
+    const activeList = Array.from(groups.values()).slice(-AgentCompanionController.MAX_BUBBLES);
+    const activeKeys = new Set(activeList.map((g) => g.groupKey));
+
+    for (const [gKey, el] of [...this.groupEls.entries()]) {
+      if (!activeKeys.has(gKey)) {
+        this.groupEls.delete(gKey);
+        if (animateRemoved) {
+          el.classList.add('leaving');
+          window.setTimeout(() => {
+            el.remove();
+            this.onLayoutChange?.();
+          }, 180);
+        } else {
+          el.remove();
+        }
+      }
+    }
+
+    for (const g of activeList) {
+      let el = this.groupEls.get(g.groupKey);
+      if (el) {
+        el.classList.remove('leaving');
+      } else {
+        el = this.createBubbleEl(g.groupKey);
+        host.appendChild(el);
+        this.groupEls.set(g.groupKey, el);
+      }
+
+      const icon =
+        g.tone === 'working'
+          ? '💻'
+          : g.tone === 'thinking'
+            ? '🧠'
+            : g.tone === 'waiting'
+              ? '⏳'
+              : g.tone === 'done'
+                ? '✅'
+                : g.tone === 'error'
+                  ? '❌'
+                  : '🐾';
+      const hasLabel = Boolean(g.label && g.label !== 'AI' && g.label !== 'MCP');
+      const formatted = hasLabel
+        ? `${icon} ${g.label}${g.count > 1 ? ` ×${g.count}` : ''} · ${g.text}`
+        : `${icon} ${g.count > 1 ? `×${g.count} ` : ''}${g.text}`;
+
+      el.dataset.tone = g.tone;
+      const textEl = el.querySelector('.agent-bubble-text') as HTMLSpanElement | null;
+      if (textEl && textEl.textContent !== formatted) {
+        textEl.textContent = formatted;
+      }
+    }
+
+    if (this.bubbles.size === 0 || this.privacyPaused) {
+      host.classList.add('hidden');
+    } else {
+      host.classList.remove('hidden');
+    }
+    this.onLayoutChange?.();
+  }
+
   private showBubble(
     key: string,
     label: string,
@@ -511,47 +721,23 @@ export class AgentCompanionController {
     autoType: boolean,
     ttlMs: number,
   ): void {
-    const host = this.bubbleEl;
-    if (!host) return;
-    this.pruneOrphans();
+    if (!this.bubbleEl) return;
 
     let entry = this.bubbles.get(key);
-    if (entry) {
-      entry.el.classList.remove('leaving');
-    } else {
-      const el = this.createBubbleEl(key);
-      host.appendChild(el);
-      entry = { el, key, label, tone, status, autoType, ttlTimer: null };
+    if (!entry) {
+      entry = { key, label, text, tone, status, autoType, ttlTimer: null };
       this.bubbles.set(key, entry);
       this.enforceCap(key);
+    } else {
+      entry.label = label;
+      entry.text = text;
+      entry.tone = tone;
+      entry.status = status;
+      entry.autoType = autoType;
     }
 
-    const icon =
-      tone === 'working'
-        ? '💻'
-        : tone === 'thinking'
-          ? '🧠'
-          : tone === 'waiting'
-            ? '⏳'
-            : tone === 'done'
-              ? '✅'
-              : tone === 'error'
-                ? '❌'
-                : '🐾';
-    const prefix = label && label !== 'AI' && label !== 'MCP' ? `${label} · ` : '';
-
-    entry.label = label;
-    entry.tone = tone;
-    entry.status = status;
-    entry.autoType = autoType;
-    entry.el.dataset.tone = tone;
-    const textEl = entry.el.querySelector('.agent-bubble-text') as HTMLSpanElement | null;
-    if (textEl) textEl.textContent = `${icon} ${prefix}${text}`;
-
-    if (!this.privacyPaused) {
-      host.classList.remove('hidden');
-    }
     this.armTtl(entry, ttlMs);
+    this.renderGroupedBubbles(false);
   }
 
   private removeBubble(key: string, animate: boolean): void {
@@ -562,18 +748,11 @@ export class AgentCompanionController {
       entry.ttlTimer = null;
     }
     this.bubbles.delete(key);
-    const el = entry.el;
-    if (animate) {
-      el.classList.add('leaving');
-      window.setTimeout(() => el.remove(), 180);
-    } else {
-      el.remove();
-    }
     if (this.bubbles.size === 0) {
-      this.bubbleEl?.classList.add('hidden');
       this.activeStatus = 'idle';
     }
     this.syncTyping();
+    this.renderGroupedBubbles(animate);
   }
 
   private hideBubble(key?: string): void {
@@ -581,16 +760,26 @@ export class AgentCompanionController {
       this.removeBubble(key, true);
       return;
     }
-    for (const k of [...this.bubbles.keys()]) {
-      this.removeBubble(k, false);
+    for (const entry of this.bubbles.values()) {
+      if (entry.ttlTimer !== null) {
+        window.clearTimeout(entry.ttlTimer);
+        entry.ttlTimer = null;
+      }
     }
+    this.bubbles.clear();
+    for (const el of this.groupEls.values()) {
+      el.remove();
+    }
+    this.groupEls.clear();
+    this.activeStatus = 'idle';
     this.bubbleEl?.classList.add('hidden');
+    this.onLayoutChange?.();
   }
 
   /** OR logic across live sessions: keep typing animation active as long as any session wants it. */
   private syncTyping(): void {
     this.getTarget()?.setAgentStatus?.(this.getStatus());
-    if (this.privacyPaused) {
+    if (this.privacyPaused || this.isTypingBlocked?.()) {
       this.stopAutoTyping();
       return;
     }

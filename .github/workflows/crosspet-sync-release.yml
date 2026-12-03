@@ -2,8 +2,8 @@ name: Sync Upstream & Build CrossPet Edition
 
 on:
   schedule:
-    # Check upstream qianyiai/KuroCat for new releases every 6 hours
-    - cron: '17 */6 * * *'
+    # Check upstream qianyiai/KuroCat for new releases once daily (02:17 UTC = 10:17 Beijing time)
+    - cron: '17 2 * * *'
   workflow_dispatch:
     inputs:
       force_build:
@@ -72,6 +72,13 @@ jobs:
           # Check if upstream tag commit is already an ancestor of HEAD
           if git merge-base --is-ancestor "refs/tags/${UPSTREAM_TAG}^{commit}" HEAD; then
             echo "Upstream $UPSTREAM_TAG is already merged into crosspet."
+            # Auto-close any previously opened conflict issue for this upstream tag (best-effort)
+            set +e
+            RESOLVED_ISSUE=$(gh issue list --state open --search "[Auto-Sync] 上游 ${UPSTREAM_TAG} in:title" --json number --jq '.[0].number // empty' 2>/dev/null)
+            if [[ -n "$RESOLVED_ISSUE" ]]; then
+              gh issue close "$RESOLVED_ISSUE" --comment "上游 **${UPSTREAM_TAG}** 已完成合并到 \`crosspet\` 分支，自动关闭此提醒。" >/dev/null 2>&1 || true
+            fi
+            set -e
           else
             echo "Merging upstream $UPSTREAM_TAG into crosspet..."
             set +e
@@ -96,13 +103,25 @@ jobs:
                 echo "::warning::Merge conflict detected while merging $UPSTREAM_TAG!"
                 git merge --abort || true
                 ISSUE_TITLE="[Auto-Sync] 上游 ${UPSTREAM_TAG} 自动合并冲突，需要手动处理"
-                ISSUE_BODY=$(printf "自动同步上游 \`qianyiai/KuroCat\` 新版本 **%s** 到 \`crosspet\` 分支时检测到代码冲突，已安全中止合并（不会影响现有版本）。\n\n### 冲突文件%b\n\n### 解决方式\n在本地仓库执行 \`git fetch upstream && git merge %s\` 解决冲突并推送到 \`crosspet\` 分支，然后手动运行 **Sync Upstream & Build CrossPet Edition** 工作流（勾选 \`force_build\`）即可。" "$UPSTREAM_TAG" "$NON_WF_CONFLICTS" "$UPSTREAM_TAG")
-                EXISTING=$(gh issue list --state open --search "$ISSUE_TITLE in:title" --json number --jq '.[0].number // empty')
-                if [[ -z "$EXISTING" ]]; then
-                  gh issue create --title "$ISSUE_TITLE" --body "$ISSUE_BODY"
+                ISSUE_BODY=$(printf "自动同步上游 \`qianyiai/KuroCat\` 新版本 **%s** 到 \`crosspet\` 分支时检测到代码冲突，已安全中止合并（不会影响现有版本）。\n\n### 冲突文件%b\n\n### 解决方式\n在本地仓库执行 \`git fetch upstream && git merge %s\` 解决冲突并推送到 \`crosspet\` 分支，然后运行 **Sync Upstream & Build CrossPet Edition** 工作流即可自动构建并发布新版本。" "$UPSTREAM_TAG" "$NON_WF_CONFLICTS" "$UPSTREAM_TAG")
+                {
+                  echo "### ⚠️ 上游 ${UPSTREAM_TAG} 存在自动合并冲突（已安全跳过）"
+                  printf "%b\n" "$NON_WF_CONFLICTS"
+                } >> "$GITHUB_STEP_SUMMARY" || true
+                # Create at most ONE GitHub Issue per conflicting tag; never crash exit 1 or spam daily emails!
+                set +e
+                EXISTING=$(gh issue list --state open --search "$ISSUE_TITLE in:title" --json number --jq '.[0].number // empty' 2>/dev/null)
+                LIST_RC=$?
+                if [[ $LIST_RC -eq 0 ]]; then
+                  if [[ -z "$EXISTING" ]]; then
+                    gh issue create --title "$ISSUE_TITLE" --body "$ISSUE_BODY" || echo "::warning::Unable to create conflict issue (check repository Issues setting)."
+                  else
+                    echo "Open conflict issue #${EXISTING} already exists for ${UPSTREAM_TAG}; skipping duplicate notification."
+                  fi
                 else
-                  gh issue comment "$EXISTING" --body "再次检查上游 **${UPSTREAM_TAG}** 时仍存在上述合并冲突。"
+                  echo "::warning::Repository Issues appear disabled or inaccessible; conflict details written to Job Summary only."
                 fi
+                set -e
                 echo "should_build=false" >> "$GITHUB_OUTPUT"
                 exit 0
               fi

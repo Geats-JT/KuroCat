@@ -19,7 +19,12 @@ use std::cell::RefCell;
 #[cfg(target_os = "linux")]
 use std::rc::Rc;
 #[cfg(target_os = "linux")]
-use webkit2gtk::{ffi, gio, SnapshotOptions, SnapshotRegion, WebView, WebViewExt};
+use tauri::Manager;
+#[cfg(target_os = "linux")]
+use webkit2gtk::{
+    ffi, gio, CacheModel, SettingsExt, SnapshotOptions, SnapshotRegion, WebContext, WebContextExt,
+    WebView, WebViewExt,
+};
 
 /// Decides whether the GTK draw-snapshot `Operator::Source` workaround should activate.
 /// - `KUROCAT_LINUX_SNAPSHOT_CLEAR=0|false|off` forces it off.
@@ -285,6 +290,43 @@ pub(super) fn configure_transparent_webview(window: &tauri::WebviewWindow) -> ta
     })
 }
 
+/// Configures WebKitGTK's lowest-footprint cache model (`DocumentViewer`) and disables the
+/// back/forward page cache so hidden/idle pages never retain extra decoded assets in RAM.
+#[cfg(target_os = "linux")]
+pub(super) fn apply_low_memory(window: &tauri::WebviewWindow) {
+    let _ = window.with_webview(|webview| {
+        let view = webview.inner();
+        if let Some(ctx) = view.web_context() {
+            ctx.set_cache_model(CacheModel::DocumentViewer);
+        }
+        if let Some(settings) = WebViewExt::settings(&view) {
+            settings.set_enable_page_cache(false);
+        }
+    });
+}
+
+/// Clears WebKitGTK's in-memory resource cache on the GTK main thread during quiet idle,
+/// screen-lock/sleep, or right after destroying the side-menu window. Purges both the active
+/// `"main"` / `"live"` WebView's own `WebContext` (Tauri/wry creates a dedicated `WebContext`
+/// rather than always using `WebContext::default()`) and the default context.
+#[cfg(target_os = "linux")]
+pub(super) fn clear_webview_cache(app: &tauri::AppHandle) {
+    for label in ["main", "live"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.with_webview(|webview| {
+                if let Some(ctx) = webview.inner().web_context() {
+                    ctx.clear_cache();
+                }
+            });
+        }
+    }
+    let _ = app.run_on_main_thread(|| {
+        if let Some(ctx) = WebContext::default() {
+            ctx.clear_cache();
+        }
+    });
+}
+
 /// Specification of the native GTK/X11/Wayland input hit-test shape (`XShapeInput` /
 /// `wl_surface.set_input_region`) for the Linux pet window.
 ///
@@ -304,6 +346,10 @@ pub(crate) struct LinuxInputRegionSpec {
     pub scale_millis: u16,
     pub peek_edge: &'static str,
     pub banner_open: bool,
+    pub top_offset_log: i32,
+    pub left_offset_log: i32,
+    pub right_offset_log: i32,
+    pub is_2d_stage: bool,
     pub picker_rects: Option<[(i32, i32, i32, i32); 3]>,
 }
 
@@ -405,22 +451,58 @@ pub(crate) fn build_linux_input_region_shape(
     let mut rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(18);
     let win_w = spec.win_log_w;
     let win_h = spec.win_log_h;
+    let top_off = spec.top_offset_log.clamp(0, (win_h - 1).max(0));
+    let left_off = spec.left_offset_log.clamp(0, (win_w - 1).max(0));
+    let right_off = spec.right_offset_log.clamp(0, (win_w - 1 - left_off).max(0));
+    let stage_w = (win_w - left_off - right_off).max(1);
+    let stage_h = (win_h - top_off).max(1);
+    let stage_x0_frac = f64::from(left_off) / f64::from(win_w);
+    let stage_w_frac = f64::from(stage_w) / f64::from(win_w);
+    let stage_y0_frac = f64::from(top_off) / f64::from(win_h);
+    let stage_h_frac = f64::from(stage_h) / f64::from(win_h);
 
     if spec.peek_edge == "left" {
         push_oval_scanline_bands(
-            &mut rects, 0.16, 0.50, 0.28, 0.34, 0.0, 0.0, 1.0, 1.0, win_w, win_h, 10,
+            &mut rects,
+            0.16,
+            0.50,
+            0.28,
+            0.34,
+            stage_x0_frac,
+            stage_y0_frac,
+            stage_w_frac,
+            stage_h_frac,
+            win_w,
+            win_h,
+            10,
         );
     } else if spec.peek_edge == "right" {
         push_oval_scanline_bands(
-            &mut rects, 0.84, 0.50, 0.28, 0.34, 0.0, 0.0, 1.0, 1.0, win_w, win_h, 10,
+            &mut rects,
+            0.84,
+            0.50,
+            0.28,
+            0.34,
+            stage_x0_frac,
+            stage_y0_frac,
+            stage_w_frac,
+            stage_h_frac,
+            win_w,
+            win_h,
+            10,
         );
     } else {
-        let (bw, bh) = crate::base_dimensions(spec.layout);
-        let cur_scale = (f64::from(spec.scale_millis) / 1000.0).clamp(0.20, 1.50);
-        let pet_w_frac = ((bw * cur_scale) / f64::from(win_w)).clamp(0.05, 1.0);
-        let pet_h_frac = ((bh * cur_scale) / f64::from(win_h)).clamp(0.05, 1.0);
-        let pet_x0 = 1.0 - pet_w_frac;
-        let pet_y0 = 1.0 - pet_h_frac;
+        // Match Windows/macOS stage mapping: 2D anchors bottom-right when a WM enforces a min
+        // floor larger than `base * scale`, whereas 3D always frames centered across `#pet-stage`.
+        let (pet_x0, pet_y0, pet_w_frac, pet_h_frac) = if spec.is_2d_stage {
+            let (bw, bh) = crate::base_dimensions(spec.layout);
+            let cur_scale = (f64::from(spec.scale_millis) / 1000.0).clamp(0.20, 1.50);
+            let pw = ((bw * cur_scale) / f64::from(win_w)).clamp(0.05, stage_w_frac);
+            let ph = ((bh * cur_scale) / f64::from(win_h)).clamp(0.05, stage_h_frac);
+            (stage_x0_frac + (stage_w_frac - pw), 1.0 - ph, pw, ph)
+        } else {
+            (stage_x0_frac, stage_y0_frac, stage_w_frac, stage_h_frac)
+        };
 
         let (cat_cx, cat_rx, tail_max_x, desk_min_x, desk_max_x, desk_max_y) = match spec.layout {
             "108" => (0.51, 0.21, 0.85, 0.04, 0.96, 0.95),
@@ -464,8 +546,16 @@ pub(crate) fn build_linux_input_region_shape(
     }
 
     if spec.banner_open {
-        let limit = crate::banner_hit_ry_limit(f64::from(win_h));
-        push_clamped_norm_rect(&mut rects, 0.0, 0.0, 1.0, limit, win_w, win_h);
+        let limit = crate::banner_hit_ry_limit(f64::from(stage_h));
+        push_clamped_norm_rect(
+            &mut rects,
+            0.0,
+            stage_y0_frac,
+            1.0,
+            stage_y0_frac + limit * stage_h_frac,
+            win_w,
+            win_h,
+        );
     }
 
     if let Some(picker_rects) = spec.picker_rects {
@@ -576,6 +666,10 @@ mod tests {
             scale_millis: 1000,
             peek_edge: "none",
             banner_open: false,
+            top_offset_log: 0,
+            left_offset_log: 0,
+            right_offset_log: 0,
+            is_2d_stage: false,
             picker_rects: None,
         };
         let shape = build_linux_input_region_shape(&base);
@@ -603,8 +697,73 @@ mod tests {
         // Update banner makes top bar clickable
         let banner_shape = build_linux_input_region_shape(&LinuxInputRegionSpec {
             banner_open: true,
-            ..base
+            ..base.clone()
         });
         assert!(point_in_shape(&banner_shape, 10, 10));
+
+        // Upward & horizontal bubble aprons stay click-through while shifted pet stays clickable
+        let headroom_shape = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            win_log_w: 280,
+            win_log_h: 192,
+            scale_millis: 300,
+            top_offset_log: 60,
+            left_offset_log: 77,
+            right_offset_log: 77,
+            banner_open: false,
+            ..base.clone()
+        });
+        assert!(!point_in_shape(&headroom_shape, 140, 20)); // top bubble apron click-through
+        assert!(!point_in_shape(&headroom_shape, 20, 120)); // left transparent apron click-through
+        assert!(!point_in_shape(&headroom_shape, 260, 120)); // right transparent apron click-through
+        assert!(point_in_shape(&headroom_shape, 140, 125)); // centered 30% cat body stays clickable
+
+        let banner_headroom = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            win_log_h: 500,
+            top_offset_log: 60,
+            banner_open: true,
+            ..base
+        });
+        assert!(!point_in_shape(&banner_headroom, 200, 20)); // top bubble apron click-through
+        assert!(point_in_shape(&banner_headroom, 10, 70)); // banner shifted down into stage
+        assert!(point_in_shape(&banner_headroom, 200, 275)); // cat center shifted down by 60px
+
+        // When a WM enforces a min floor wider than 20% pet (e.g. 160x160 > 84x88),
+        // 3D centers across the full stage while 2D anchors bottom-right.
+        let stage_3d = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            win_log_w: 160,
+            win_log_h: 160,
+            scale_millis: 200,
+            is_2d_stage: false,
+            ..base.clone()
+        });
+        assert!(point_in_shape(&stage_3d, 76, 78)); // centered 3D cat head
+        let stage_2d = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            win_log_w: 160,
+            win_log_h: 160,
+            scale_millis: 200,
+            is_2d_stage: true,
+            ..base.clone()
+        });
+        assert!(!point_in_shape(&stage_2d, 20, 20)); // top-left empty in 2D floor
+        assert!(point_in_shape(&stage_2d, 118, 125)); // bottom-right anchored 2D cat
+
+        // Desktop Fishing (`full_capture = true, locked = false`) overrides click-through so
+        // sailboat, water, and HUD buttons are clickable everywhere, even if click-through lock
+        // was enabled beforehand; exiting fishing restores silhouette or hover-fade/lock cleanly.
+        let fishing_shape = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            full_capture: true,
+            locked: false,
+            ..base.clone()
+        });
+        assert_eq!(fishing_shape, LinuxInputRegionShape::FullWindow);
+        assert!(point_in_shape(&fishing_shape, 10, 10));
+        assert!(point_in_shape(&fishing_shape, 405, 15));
+
+        let restored_locked = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            full_capture: false,
+            locked: true,
+            ..base
+        });
+        assert_eq!(restored_locked, LinuxInputRegionShape::Empty);
     }
 }

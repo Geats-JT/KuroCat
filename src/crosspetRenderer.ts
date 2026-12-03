@@ -16,6 +16,7 @@
 import type { CrossPetId } from './catSkins';
 import type { AgentStatusKind } from './agentCompanion';
 import { pickCrossPetLine, type CrossPetLineCategory } from './crosspetLines';
+import type { DaFeiYuFishingMetrics, DaFeiYuFishingPose } from './dafeiyuRenderer';
 
 // Claude armless + eye overlay + edge peek + 10 optimized vignettes
 import claudeIdle from './assets/crosspet/claude/armless_idle.webp';
@@ -2186,6 +2187,234 @@ export class CrossPetRenderer {
     }
 
     ctx.restore();
+  }
+
+  /** Anchor right atop the character's hair crown for the unlocked 1% Golden Crown in desktop mode. */
+  public getDesktopCrownAnchor(
+    now: number,
+    layout: CrossPetLayout,
+  ): { x: number; y: number; tilt: number } {
+    const g = this.computeGeom(now, layout);
+    const crownY = this.characterId === 'gpt' ? 0.165 : 0.135;
+    const crownX = this.characterId === 'claude' ? 0.46 : 0.49;
+    const pt = g.spritePointToWorld(crownX, crownY);
+    return { x: pt.x, y: pt.y, tilt: this.bodyTilt };
+  }
+
+  /** Steps CrossPet's blink, Live2D bobber gaze, gentle blush, and 3rd-limb sway during 2D Fishing mode. */
+  public stepFishing(
+    dt: number,
+    now: number,
+    pose: DaFeiYuFishingPose | null,
+  ): void {
+    const safeDt = Math.max(0.001, Math.min(0.05, dt));
+    if (now >= this.nextBlinkAt) {
+      this.blinkUntil = now + 115 + Math.random() * 65;
+      this.nextBlinkAt = now + 3400 + Math.random() * 2600;
+    }
+
+    // Settle keyboard-mode body shift, vignettes, and slap cleanly back to neutral
+    this.bodyShiftX *= Math.exp(-12 * safeDt);
+    this.bodyShiftVel = 0;
+    this.bodyDiveY *= Math.exp(-12 * safeDt);
+    this.bodyBob *= Math.exp(-10 * safeDt);
+    this.tail.phase *= Math.exp(-14 * safeDt);
+    this.tail.squash *= Math.exp(-12 * safeDt);
+    this.vignetteBlend = 0;
+    this.vignetteKey = null;
+
+    const targetTilt = (pose?.headTilt ?? 0) * 0.65;
+    this.bodyTilt += (targetTilt - this.bodyTilt) * (1 - Math.exp(-12 * safeDt));
+
+    // Live2D irises track the bobber/catch smoothly (normalized [-1, 1])
+    const gazeTx = Math.max(-1, Math.min(1, pose?.eyeLookX ?? 0.32));
+    const gazeTy = Math.max(-1, Math.min(1, pose?.eyeLookY ?? 0.45));
+    const gLerp = 1 - Math.exp(-14 * safeDt);
+    this.eyeGazeX += (gazeTx - this.eyeGazeX) * gLerp;
+    this.eyeGazeY += (gazeTy - this.eyeGazeY) * gLerp;
+
+    const blushGoal = pose?.happy
+      ? 0.72
+      : (pose?.curious ?? 0) > 0.4 || (pose?.cross ?? 0) > 0.35
+        ? 0.46
+        : 0.14;
+    this.blushLevel += (blushGoal - this.blushLevel) * (1 - Math.exp(-8 * safeDt));
+
+    const wagRate = 3.4 + (pose?.tailBoost ?? 0) * 1.45 + (pose?.happy ? 4.6 : 0);
+    this.tail.wagPhaseX = (this.tail.wagPhaseX + safeDt * wagRate) % (Math.PI * 200);
+    this.tail.wagPhaseY = (this.tail.wagPhaseY + safeDt * wagRate * 1.12) % (Math.PI * 200);
+    this.tail.activeWag = Math.sin(this.tail.wagPhaseX) * (pose?.happy ? 0.30 : 0.16);
+  }
+
+  /** Computes standing-on-sailboat geometry for 2D Fishing mode. */
+  public computeFishingMetrics(
+    now: number,
+    _layout: CrossPetLayout,
+    pose: DaFeiYuFishingPose | null,
+    centerX: number,
+    pierFootY: number,
+  ): DaFeiYuFishingMetrics & {
+    drawW: number;
+    drawH: number;
+    pivotY: number;
+    pivotOff: number;
+    spritePointToWorld: (nx: number, ny: number) => { x: number; y: number };
+  } {
+    const p = CROSSPET_PROFILES[this.characterId];
+    const breath = Math.sin(now * 0.0034) * 1.6;
+    const hopY = pose?.hopY ?? 0;
+    const charCenterX = centerX;
+    const charBaseY = pierFootY + breath + hopY;
+    const drawW = 212;
+    const drawH = drawW * (p.natH / p.natW);
+    const pivotOff = 38;
+    const pivotY = charBaseY - pivotOff;
+    const tilt = this.bodyTilt;
+
+    const spritePointToWorld = (normX: number, normY: number) => {
+      const lx = (normX - 0.5) * drawW;
+      const ly = normY * drawH - drawH + pivotOff;
+      const c = Math.cos(tilt);
+      const s = Math.sin(tilt);
+      return {
+        x: charCenterX + lx * c - ly * s,
+        y: pivotY + lx * s + ly * c,
+      };
+    };
+
+    const crownNormX = this.characterId === 'claude' ? 0.46 : 0.49;
+    const crownNormY = this.characterId === 'gpt' ? 0.165 : 0.135;
+    const headPt = spritePointToWorld(crownNormX, 0.42);
+    const crownPt = spritePointToWorld(crownNormX, crownNormY);
+    const leftShoulder = spritePointToWorld(p.shL[0], p.shL[1]);
+    const rightShoulder = spritePointToWorld(p.shR[0], p.shR[1]);
+
+    return {
+      charCenterX,
+      charBaseY,
+      headX: headPt.x,
+      headY: headPt.y,
+      crownX: crownPt.x,
+      crownY: crownPt.y,
+      headTilt: tilt,
+      leftShoulder,
+      rightShoulder,
+      drawW,
+      drawH,
+      pivotY,
+      pivotOff,
+      spritePointToWorld,
+    };
+  }
+
+  /** Renders CrossPet's 3rd limb + armless body + Live2D eyes on the wooden sailboat during 2D Fishing mode. */
+  public renderFishingBody(
+    ctx: CanvasRenderingContext2D,
+    now: number,
+    layout: CrossPetLayout,
+    pose: DaFeiYuFishingPose | null,
+    centerX: number,
+    pierFootY: number,
+  ): DaFeiYuFishingMetrics {
+    const p = CROSSPET_PROFILES[this.characterId];
+    const g = this.computeFishingMetrics(now, layout, pose, centerX, pierFootY);
+
+    // 1) Character's 3rd limb swaying gently behind the sailboat bench
+    const tailRoot = g.spritePointToWorld(p.tailRoot[0], p.tailRoot[1]);
+    const tailTipX = Math.min(layout.logicalW - 22, tailRoot.x + 68 + Math.sin(this.tail.wagPhaseX) * 8);
+    const tailTipY = tailRoot.y + (p.thirdLimbKind === 'quill' ? -18 : 8) + Math.cos(this.tail.wagPhaseY) * 6;
+    this.drawThirdLimb(
+      ctx,
+      p.thirdLimbKind,
+      tailRoot.x,
+      tailRoot.y,
+      tailTipX,
+      tailTipY,
+      0,
+      this.tail.activeWag,
+      layout.logicalW,
+      pierFootY,
+      'back',
+    );
+
+    // 2) Full unclipped armless sprite perched on a character-tinted deck cushion
+    const isBlinking = now < this.blinkUntil;
+    let exprKey: 'idle' | 'blink' | 'shy' | 'happy' | 'angry' = 'idle';
+    if (layout.privacyMode) exprKey = 'blink';
+    else if (pose?.happy) exprKey = 'happy';
+    else if ((pose?.cross ?? 0) > 0.7) exprKey = 'shy';
+    else if (isBlinking && !(pose?.curious && pose.curious > 0.5)) exprKey = 'blink';
+
+    const img = this.getSprite(exprKey) ?? this.getSprite('idle');
+    if (img && img.complete && img.naturalWidth > 0) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(20, 12, 6, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(g.charCenterX, pierFootY + 2, 48, 9.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const cushGrad = ctx.createLinearGradient(g.charCenterX - 42, pierFootY - 8, g.charCenterX + 42, pierFootY + 6);
+      cushGrad.addColorStop(0, p.sleeve.grad0);
+      cushGrad.addColorStop(0.5, p.sleeve.grad1);
+      cushGrad.addColorStop(1, p.sleeve.grad2);
+      ctx.fillStyle = cushGrad;
+      ctx.strokeStyle = p.sleeve.outline;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.ellipse(g.charCenterX, pierFootY - 2, 44, 8.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.translate(g.charCenterX, g.pivotY);
+      ctx.rotate(g.headTilt);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, -g.drawW * 0.5, -g.drawH + g.pivotOff, g.drawW, g.drawH);
+
+      if (exprKey === 'idle' || exprKey === 'shy') {
+        this.renderLiveEyes(ctx, g.drawW, g.drawH, g.pivotOff, p);
+      }
+
+      if (this.blushLevel > 0.08) {
+        for (const [cxN, cyN] of p.cheeks) {
+          const chx = (cxN - 0.5) * g.drawW;
+          const chy = cyN * g.drawH - g.drawH + g.pivotOff;
+          const rX = 9.5 + this.blushLevel * 3.8;
+          const rY = 5.2 + this.blushLevel * 1.8;
+          const grad = ctx.createRadialGradient(chx, chy, 1, chx, chy, rX);
+          grad.addColorStop(0, `rgba(255, 110, 148, ${(this.blushLevel * 0.44).toFixed(3)})`);
+          grad.addColorStop(1, 'rgba(255, 140, 170, 0)');
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.ellipse(chx, chy, rX, rY, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    if (layout.privacyMode) {
+      const eyeL = g.spritePointToWorld(p.eyes[0].ix, p.eyes[0].iy);
+      const eyeR = g.spritePointToWorld(p.eyes[1].ix, p.eyes[1].iy);
+      const shyBob = Math.sin(now * 0.008) * 1.4;
+      this.drawFishingArm(ctx, 'left', g.leftShoulder.x, g.leftShoulder.y, eyeL.x, eyeL.y + shyBob, 0);
+      this.drawFishingArm(ctx, 'right', g.rightShoulder.x, g.rightShoulder.y, eyeR.x, eyeR.y - shyBob, 0);
+    }
+
+    return g;
+  }
+
+  /** Draws the active CrossPet character's themed outfit sleeve & hand for 2D Fishing. */
+  public drawFishingArm(
+    ctx: CanvasRenderingContext2D,
+    side: 'left' | 'right',
+    sx: number,
+    sy: number,
+    px: number,
+    py: number,
+    squash = 0,
+  ): void {
+    const p = CROSSPET_PROFILES[this.characterId];
+    this.drawCharacterArm(ctx, p.sleeve, sx, sy, px, py, side, squash, 92);
   }
 
   /** Renders the native CrossPet edge_left_peek / edge_right_peek sprite cleanly peeking from the screen edge. */

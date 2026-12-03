@@ -4,20 +4,43 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
 import { DEFAULT_BUILTIN_CATS, isAnimeSpriteSkinId, type CatSkinConfig } from './catSkins';
+import {
+  isNameTagMaterial,
+  resolveCatNameTagEntry,
+  sanitizeTagName,
+  type CatNameTagEntry,
+  type CatNameTagMap,
+} from './catNameTag';
 import type { TreatFlavor } from './treatTypes';
+import {
+  DEFAULT_FISHING_SNAPSHOT,
+  FISHING_UNLIMITED_CASTS_TEST,
+  KEYS_PER_FISHING_CAST,
+  normalizeFishingSceneId,
+  normalizeFishingTreatFlavor,
+  type FishingMenuCommand,
+  type FishingSnapshot,
+  type FishingTreatFlavor,
+} from './fishingTypes';
 import { isKeyboardLayoutId, normalizeKeyboardLayout, type KeyboardLayoutId } from './keyboardLayout';
+import { normalizeObsEyeAnchor, type ObsEyeAnchor } from './obsEyeAnchor';
 import {
   applyDomTranslations,
   isMacPlatform,
+  isWindowsPlatform,
   localizeBreedName,
   normalizeLanguageSetting,
+  onLocaleLoaded,
   setActiveLocale,
+  setActiveLocaleAsync,
   t,
 } from './i18n';
 
 interface AppSettings {
   x: number | null;
   y: number | null;
+  displayId?: string | null;
+  windowsDisplayId?: string | null;
   scale: number;
   opacity?: number;
   alwaysOnTop: boolean;
@@ -47,15 +70,18 @@ interface AppSettings {
   obsEnabled: boolean;
   obsPort: number;
   obsHidePet: boolean;
+  obsEyeAnchor?: ObsEyeAnchor;
   liveCaptureEnabled?: boolean;
   liveChromaColor?: 'blue' | 'green' | 'magenta';
   liveHidePet?: boolean;
   renderMode?: '2d' | '3d';
   collarColor?: 'none' | 'red' | 'blue' | 'pink' | 'green';
+  catNameTags?: CatNameTagMap;
   headphoneMode?: 'auto' | 'on' | 'off';
   tabletMode?: 'auto' | 'mouse' | 'tablet';
   gamepadMode?: 'auto' | 'off' | 'on';
   eyeGazeMode?: 'screen' | 'window';
+  hoverFadeMode?: 'off' | 'ctrl' | 'locked';
   fpsCap?: number;
   language?: string;
   treatFlavor?: TreatFlavor;
@@ -85,19 +111,41 @@ interface AdminStatus {
   supported: boolean;
   elevated: boolean;
   macInputDiag?: boolean;
+  linuxWaylandInputHint?: boolean;
+}
+
+interface PetRuntimeStatus {
+  visible: boolean;
+  pausedGuard: boolean;
+}
+
+interface DisplayOption {
+  id: string;
+  name: string;
+  index: number;
+  primary: boolean;
+}
+
+interface DisplaySelectorState {
+  supported: boolean;
+  selectedId: string | null;
+  displays: DisplayOption[];
 }
 
 type MenuTabId = 'appearance' | 'interact' | 'system';
-type InteractSectionId = 'keyboard' | 'peripherals' | 'emotions' | 'companion';
+type InteractSectionId = 'style' | 'keyboard' | 'peripherals' | 'emotions' | 'audio' | 'companion' | 'startup';
 
 const BREED_COLLAPSED_STORAGE_KEY = 'kurocat_breed_collapsed';
-const INTERACT_COLLAPSED_STORAGE_KEY = 'kurocat_interact_collapsed_v2';
+const INTERACT_COLLAPSED_STORAGE_KEY = 'kurocat_interact_collapsed_v3';
 
 const DEFAULT_INTERACT_COLLAPSED: Record<InteractSectionId, boolean> = {
+  style: false,
   keyboard: true,
   peripherals: true,
   emotions: true,
-  companion: false,
+  audio: true,
+  companion: true,
+  startup: true,
 };
 
 function loadBreedCollapsed(): boolean {
@@ -173,27 +221,42 @@ let settings: AppSettings = {
   obsEnabled: false,
   obsPort: 27421,
   obsHidePet: false,
+  obsEyeAnchor: 'center',
   liveCaptureEnabled: false,
   liveChromaColor: 'blue',
   liveHidePet: false,
   renderMode: '3d',
   collarColor: 'none',
+  catNameTags: {},
   headphoneMode: 'off',
   tabletMode: 'auto',
   gamepadMode: 'auto',
   eyeGazeMode: 'screen',
+  hoverFadeMode: 'off',
   fpsCap: 0,
   language: 'auto',
-  treatFlavor: 'tuna',
+  treatFlavor: 'chicken',
   treatFedCount: 0,
 };
+
+function cloneDefaultFishingSnapshot(): FishingSnapshot {
+  return {
+    ...DEFAULT_FISHING_SNAPSHOT,
+    ingredients: { ...DEFAULT_FISHING_SNAPSHOT.ingredients },
+    treatBag: { ...DEFAULT_FISHING_SNAPSHOT.treatBag },
+    dexCounts: { ...DEFAULT_FISHING_SNAPSHOT.dexCounts },
+  };
+}
+
+let inTauriMode = true;
+let fishingState: FishingSnapshot = cloneDefaultFishingSnapshot();
 
 let catList: CatSkinConfig[] = [...DEFAULT_BUILTIN_CATS];
 let resolvedBackendLocale: string | null = null;
 let sliderDragging = false;
 let opacitySliderDragging = false;
 let volumeSliderDragging = false;
-let currentAppVersion = '5.1.5';
+let currentAppVersion = '5.1.7';
 let cachedUpdateInfo: UpdateInfo | null = null;
 let updateBusy = false;
 let activeTab: MenuTabId = 'appearance';
@@ -203,8 +266,17 @@ let shouldScrollActiveBreed = true;
 let settingsPatchSeq = 0;
 let padUnavailable = false;
 let adminStatus: AdminStatus = { supported: false, elevated: false, macInputDiag: false };
+let petRuntimeStatus: PetRuntimeStatus = { visible: true, pausedGuard: false };
+let displaySelectorState: DisplaySelectorState = {
+  supported: false,
+  selectedId: null,
+  displays: [],
+};
 let pauseHotkeyStatus: 'active' | 'conflict' | 'disabled' = 'active';
 let recordingPauseHotkey = false;
+let nameTagComposing = false;
+let nameTagDebounceTimer: number | null = null;
+let lastSyncedTagBreed = '';
 
 const menuEl = document.getElementById('context-menu') as HTMLDivElement;
 const tabBodyEl = document.getElementById('menu-tab-body') as HTMLDivElement | null;
@@ -229,7 +301,15 @@ const emotionsSummaryPillEl = document.getElementById('emotions-summary-pill') a
 const treatFedBadgeEl = document.getElementById('treat-fed-badge') as HTMLSpanElement | null;
 const btnOpenTailPickerEl = document.getElementById('btn-open-tail-picker') as HTMLButtonElement | null;
 const langSelectEl = document.getElementById('lang-select') as HTMLSelectElement | null;
+const petStatusBannerEl = document.getElementById('pet-status-banner') as HTMLDivElement | null;
+const petStatusTextEl = document.getElementById('pet-status-text') as HTMLSpanElement | null;
+const btnPetStatusRestoreEl = document.getElementById('btn-pet-status-restore') as HTMLButtonElement | null;
+const displaySelectRowEl = document.getElementById('display-select-row') as HTMLDivElement | null;
+const displaySelectEl = document.getElementById('display-select') as HTMLSelectElement | null;
 const btnHeaderAdminEl = document.getElementById('btn-header-admin') as HTMLButtonElement | null;
+const btnFooterAdminEl = document.getElementById('btn-footer-admin') as HTMLButtonElement | null;
+const footerAdminLabelEl = document.getElementById('footer-admin-label') as HTMLSpanElement | null;
+const sysAdminBannerEl = document.getElementById('sys-admin-banner') as HTMLDivElement | null;
 const btnRestartAdminEl = document.getElementById('btn-restart-admin') as HTMLButtonElement | null;
 const adminRestartLabelEl = document.getElementById('admin-restart-label') as HTMLSpanElement | null;
 const swAutostartEl = document.getElementById('sw-autostart') as HTMLButtonElement | null;
@@ -248,6 +328,58 @@ const emotionHotkeysKbdEl = document.getElementById('emotion-hotkeys-kbd') as HT
 const btnPauseHotkeyEl = document.getElementById('btn-pause-hotkey') as HTMLButtonElement | null;
 const btnPauseHotkeyClearEl = document.getElementById('btn-pause-hotkey-clear') as HTMLButtonElement | null;
 const pauseHotkeyHintEl = document.getElementById('pause-hotkey-hint') as HTMLDivElement | null;
+const nameTagSwitch = document.querySelector<HTMLInputElement>('#nametag-enabled');
+const nameTagRowEl = document.getElementById('nametag-row') as HTMLDivElement | null;
+const nameTagInputEl = document.getElementById('nametag-input') as HTMLInputElement | null;
+const nameTagClearBtnEl = document.getElementById('nametag-clear-btn') as HTMLButtonElement | null;
+const nameTagMatRowEl = document.getElementById('nametag-mat-row') as HTMLDivElement | null;
+
+const tabFishingLiveDotEl = document.getElementById('tab-fishing-live-dot') as HTMLSpanElement | null;
+const crownRowLabelEl = document.getElementById('crown-row-label') as HTMLSpanElement | null;
+const crownRowEl = document.getElementById('crown-row') as HTMLDivElement | null;
+const crownLockBadgeEl = document.getElementById('crown-lock-badge') as HTMLSpanElement | null;
+const swWearCrownEl = document.getElementById('sw-wear-crown') as HTMLButtonElement | null;
+const goldRodFishingRowEl = document.getElementById('gold-rod-fishing-row') as HTMLDivElement | null;
+const goldRodFishingLabelEl = document.getElementById('gold-rod-fishing-label') as HTMLSpanElement | null;
+const swUseGoldRodFishingEl = document.getElementById('sw-use-gold-rod-fishing') as HTMLButtonElement | null;
+const dafeiyuFishingNoteEl = document.getElementById('dafeiyu-fishing-note') as HTMLDivElement | null;
+const fishingCardEl = document.getElementById('fishing-card') as HTMLElement | null;
+const fishingCardTitleEl = document.getElementById('fishing-card-title') as HTMLSpanElement | null;
+const fishingCastsBadgeEl = document.getElementById('fishing-casts-badge') as HTMLSpanElement | null;
+const fishTypingToggleLabelEl = document.getElementById('fish-typing-toggle-label') as HTMLSpanElement | null;
+const swFishingTypingEl = document.getElementById('sw-fishing-typing') as HTMLButtonElement | null;
+const fishingProgressBoxEl = document.getElementById('fishing-progress-box') as HTMLDivElement | null;
+const menuTypingFillEl = document.getElementById('menu-typing-fill') as HTMLDivElement | null;
+const menuTypingTextEl = document.getElementById('menu-typing-text') as HTMLSpanElement | null;
+const menuTypingPrivacyEl = document.getElementById('menu-typing-privacy') as HTMLSpanElement | null;
+const btnToggleFishingEl = document.getElementById('btn-toggle-fishing') as HTMLButtonElement | null;
+const btnToggleFishingLabelEl = document.getElementById('btn-toggle-fishing-label') as HTMLSpanElement | null;
+const fishReelLabelEl = document.getElementById('fish-reel-label') as HTMLSpanElement | null;
+const btnFishReelBarEl = document.getElementById('btn-fishreel-bar') as HTMLButtonElement | null;
+const btnFishReelWheelEl = document.getElementById('btn-fishreel-wheel') as HTMLButtonElement | null;
+const fishPlayLabelEl = document.getElementById('fish-play-label') as HTMLSpanElement | null;
+const btnFishPlayCompanionEl = document.getElementById('btn-fishplay-companion') as HTMLButtonElement | null;
+const btnFishPlayManualEl = document.getElementById('btn-fishplay-manual') as HTMLButtonElement | null;
+const dexPillDrumstickEl = document.getElementById('dex-pill-drumstick') as HTMLSpanElement | null;
+const dexPillSalmonEl = document.getElementById('dex-pill-salmon') as HTMLSpanElement | null;
+const dexPillLobsterEl = document.getElementById('dex-pill-lobster') as HTMLSpanElement | null;
+const fishDexStripEl = document.getElementById('menu-fish-dex-strip') as HTMLDivElement | null;
+const dexPillCrownEl = document.getElementById('dex-pill-crown') as HTMLSpanElement | null;
+const treatCardTitleEl = document.getElementById('treat-card-title') as HTMLSpanElement | null;
+const treatLabelLobsterEl = document.getElementById('treat-label-lobster') as HTMLSpanElement | null;
+const treatMetaChickenEl = document.getElementById('treat-meta-chicken') as HTMLSpanElement | null;
+const treatMetaSalmonEl = document.getElementById('treat-meta-salmon') as HTMLSpanElement | null;
+const treatMetaLobsterEl = document.getElementById('treat-meta-lobster') as HTMLSpanElement | null;
+const btnFeedTreatEl = document.getElementById('btn-feed-treat') as HTMLButtonElement | null;
+const btnFeedTreatLabelEl = document.getElementById('btn-feed-treat-label') as HTMLSpanElement | null;
+const styleSummaryPillEl = document.getElementById('style-summary-pill') as HTMLSpanElement | null;
+const audioCardTitleEl = document.getElementById('audio-card-title') as HTMLSpanElement | null;
+const audioSummaryPillEl = document.getElementById('audio-summary-pill') as HTMLSpanElement | null;
+const companionCardTitleEl = document.getElementById('companion-card-title') as HTMLSpanElement | null;
+const companionSummaryPillEl = document.getElementById('companion-summary-pill') as HTMLSpanElement | null;
+const sysDisplayTitleEl = document.getElementById('sys-display-title') as HTMLSpanElement | null;
+const sysStartupTitleEl = document.getElementById('sys-startup-title') as HTMLSpanElement | null;
+const startupSummaryPillEl = document.getElementById('startup-summary-pill') as HTMLSpanElement | null;
 
 const STANDALONE_HOTKEY_CODES = new Set([
   'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'Pause', 'ScrollLock',
@@ -521,6 +653,328 @@ function renderBreedPills(): void {
   }
 }
 
+function applyFishingSnapshot(raw: Partial<FishingSnapshot> | null | undefined): void {
+  if (!raw || typeof raw !== 'object') return;
+  const base = cloneDefaultFishingSnapshot();
+  const legacyIngChicken = Math.max(0, Math.floor(Number(raw.ingredients?.chicken ?? 0) || 0));
+  const legacyIngSalmon = Math.max(0, Math.floor(Number(raw.ingredients?.salmon ?? 0) || 0));
+  const legacyIngLobster = Math.max(0, Math.floor(Number(raw.ingredients?.lobster ?? 0) || 0));
+  fishingState = {
+    ...base,
+    ...raw,
+    active: Boolean(raw.active),
+    playMode: raw.playMode === 'manual' ? 'manual' : 'companion',
+    reelMode: raw.reelMode === 'wheel' ? 'wheel' : 'bar',
+    sceneId: normalizeFishingSceneId(raw.sceneId),
+    typingCountEnabled: Boolean(raw.typingCountEnabled),
+    keysPerCast: KEYS_PER_FISHING_CAST,
+    typingProgress:
+      typeof raw.typingProgress === 'number' && Number.isFinite(raw.typingProgress)
+        ? Math.max(0, Math.min(KEYS_PER_FISHING_CAST - 1, Math.floor(raw.typingProgress)))
+        : 0,
+    typingTotalKeys:
+      typeof raw.typingTotalKeys === 'number' && Number.isFinite(raw.typingTotalKeys)
+        ? Math.max(0, Math.floor(raw.typingTotalKeys))
+        : 0,
+    fishingCasts:
+      typeof raw.fishingCasts === 'number' && Number.isFinite(raw.fishingCasts)
+        ? Math.max(0, Math.floor(raw.fishingCasts))
+        : base.fishingCasts,
+    caughtCount:
+      typeof raw.caughtCount === 'number' && Number.isFinite(raw.caughtCount)
+        ? Math.max(0, Math.floor(raw.caughtCount))
+        : 0,
+    perfectCount:
+      typeof raw.perfectCount === 'number' && Number.isFinite(raw.perfectCount)
+        ? Math.max(0, Math.floor(raw.perfectCount))
+        : 0,
+    luckyCastsLeft:
+      typeof raw.luckyCastsLeft === 'number' && Number.isFinite(raw.luckyCastsLeft)
+        ? Math.max(0, Math.floor(raw.luckyCastsLeft))
+        : 0,
+    ingredients: {
+      chicken: 0,
+      salmon: 0,
+      lobster: 0,
+    },
+    treatBag: {
+      chicken:
+        Math.max(0, Math.floor(Number(raw.treatBag?.chicken ?? base.treatBag.chicken) || 0)) +
+        legacyIngChicken,
+      salmon:
+        Math.max(0, Math.floor(Number(raw.treatBag?.salmon ?? base.treatBag.salmon) || 0)) +
+        legacyIngSalmon,
+      lobster:
+        Math.max(0, Math.floor(Number(raw.treatBag?.lobster ?? base.treatBag.lobster) || 0)) +
+        legacyIngLobster,
+    },
+    crownUnlocked: Boolean(raw.crownUnlocked),
+    wearCrown: Boolean(raw.crownUnlocked && raw.wearCrown),
+    goldRodUnlocked: Boolean(raw.goldRodUnlocked || raw.crownUnlocked),
+    useGoldRod: Boolean(raw.goldRodUnlocked || raw.crownUnlocked)
+      ? typeof raw.useGoldRod === 'boolean'
+        ? raw.useGoldRod
+        : true
+      : false,
+    dexCounts: {
+      drumstick: Math.max(0, Math.floor(Number(raw.dexCounts?.drumstick ?? 0) || 0)),
+      salmon: Math.max(0, Math.floor(Number(raw.dexCounts?.salmon ?? 0) || 0)),
+      lobster: Math.max(0, Math.floor(Number(raw.dexCounts?.lobster ?? 0) || 0)),
+      crown: Math.max(0, Math.floor(Number(raw.dexCounts?.crown ?? 0) || 0)),
+    },
+  };
+}
+
+function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
+  switch (cmd.action) {
+    case 'start':
+      fishingState.active = true;
+      break;
+    case 'stop':
+      fishingState.active = false;
+      break;
+    case 'set-reel-mode':
+      fishingState.reelMode = cmd.mode;
+      break;
+    case 'set-play-mode':
+      fishingState.playMode = cmd.mode;
+      break;
+    case 'set-scene':
+      fishingState.sceneId = normalizeFishingSceneId(cmd.sceneId);
+      break;
+    case 'set-typing-count':
+      fishingState.typingCountEnabled = Boolean(cmd.enabled);
+      break;
+    case 'exchange-treat':
+      if (fishingState.ingredients[cmd.flavor] >= 1) {
+        fishingState.ingredients[cmd.flavor] -= 1;
+        fishingState.treatBag[cmd.flavor] += 1;
+      }
+      break;
+    case 'feed-treat':
+      if (fishingState.treatBag[cmd.flavor] >= 1) {
+        fishingState.treatBag[cmd.flavor] -= 1;
+        settings.treatFedCount = (settings.treatFedCount ?? 0) + 1;
+      } else if (fishingState.ingredients[cmd.flavor] >= 1) {
+        fishingState.ingredients[cmd.flavor] -= 1;
+        settings.treatFedCount = (settings.treatFedCount ?? 0) + 1;
+      }
+      break;
+    case 'toggle-crown':
+      if (fishingState.crownUnlocked) {
+        fishingState.wearCrown = typeof cmd.wear === 'boolean' ? cmd.wear : !fishingState.wearCrown;
+      }
+      break;
+    case 'toggle-gold-rod':
+      if (fishingState.goldRodUnlocked) {
+        fishingState.useGoldRod = typeof cmd.use === 'boolean' ? cmd.use : !fishingState.useGoldRod;
+      }
+      break;
+    case 'summon-test':
+      break;
+  }
+}
+
+async function sendFishingCommand(cmd: FishingMenuCommand): Promise<void> {
+  if (!inTauriMode) {
+    simulateFishingCommandPreview(cmd);
+    syncUI();
+    return;
+  }
+  try {
+    await invoke('fishing_command_from_menu', { cmd });
+  } catch (err) {
+    console.warn('Fishing command failed:', cmd, err);
+  }
+}
+
+function syncCustomBilingualLabels(): void {
+  const crownLabel = t('menu.crown_label');
+  if (crownRowLabelEl) crownRowLabelEl.textContent = crownLabel;
+  if (swWearCrownEl) swWearCrownEl.setAttribute('aria-label', crownLabel);
+  const goldRodLabel = t('menu.gold_rod_label');
+  const goldRodTip = t('menu.gold_rod_tip');
+  if (goldRodFishingLabelEl) goldRodFishingLabelEl.textContent = goldRodLabel;
+  if (goldRodFishingRowEl) goldRodFishingRowEl.title = goldRodTip;
+  if (swUseGoldRodFishingEl) swUseGoldRodFishingEl.setAttribute('aria-label', goldRodLabel);
+  if (dafeiyuFishingNoteEl) {
+    dafeiyuFishingNoteEl.textContent = fishingState.crownUnlocked
+      ? t('menu.dafeiyu_fishing_note_crown')
+      : t('menu.dafeiyu_fishing_note');
+  }
+  if (fishingCardTitleEl) fishingCardTitleEl.textContent = t('menu.section_fishing');
+  const typingToggleLabel = t('menu.fishing_typing_toggle', { keys: KEYS_PER_FISHING_CAST });
+  if (fishTypingToggleLabelEl) {
+    fishTypingToggleLabelEl.textContent = typingToggleLabel;
+  }
+  if (swFishingTypingEl) {
+    swFishingTypingEl.setAttribute('aria-label', typingToggleLabel);
+  }
+  if (menuTypingPrivacyEl) menuTypingPrivacyEl.textContent = t('menu.fishing_typing_privacy');
+  if (fishReelLabelEl) fishReelLabelEl.textContent = t('menu.fishing_reel_mode');
+  if (btnFishReelBarEl) btnFishReelBarEl.textContent = t('menu.fishing_reel_bar');
+  if (btnFishReelWheelEl) btnFishReelWheelEl.textContent = t('menu.fishing_reel_wheel');
+  if (fishPlayLabelEl) fishPlayLabelEl.textContent = t('menu.fishing_play_mode');
+  if (btnFishPlayCompanionEl) btnFishPlayCompanionEl.textContent = t('menu.fishing_play_companion');
+  if (btnFishPlayManualEl) btnFishPlayManualEl.textContent = t('menu.fishing_play_manual');
+  if (treatCardTitleEl) treatCardTitleEl.textContent = t('menu.section_treat_feed');
+  if (treatLabelLobsterEl) {
+    const lobsterLabel = t('menu.treat_flavor_lobster');
+    treatLabelLobsterEl.textContent = lobsterLabel;
+    const lobsterBtn = treatLabelLobsterEl.closest<HTMLButtonElement>('[data-treatflavor="lobster"]');
+    if (lobsterBtn) lobsterBtn.title = lobsterLabel;
+  }
+  if (audioCardTitleEl) audioCardTitleEl.textContent = t('menu.section_audio');
+  if (companionCardTitleEl) companionCardTitleEl.textContent = t('menu.section_companion_privacy');
+  if (sysDisplayTitleEl) sysDisplayTitleEl.textContent = t('menu.section_display');
+  if (sysStartupTitleEl) sysStartupTitleEl.textContent = t('menu.section_startup');
+}
+
+function syncFishingUI(): void {
+  const isDafeiyu = isAnimeSpriteSkinId(settings.catBreed);
+  const activeFlavor: FishingTreatFlavor = normalizeTreatFlavor(settings.treatFlavor);
+
+  if (tabFishingLiveDotEl) {
+    tabFishingLiveDotEl.classList.toggle('hidden', !fishingState.active);
+  }
+
+  if (fishingCardEl) {
+    fishingCardEl.classList.remove('hidden');
+  }
+  if (dafeiyuFishingNoteEl) {
+    dafeiyuFishingNoteEl.textContent = fishingState.crownUnlocked
+      ? t('menu.dafeiyu_fishing_note_crown')
+      : t('menu.dafeiyu_fishing_note');
+    dafeiyuFishingNoteEl.classList.toggle('hidden', !isDafeiyu);
+  }
+
+  // Secret Easter-egg Golden Crown: completely hidden until actually caught & unlocked!
+  if (crownRowEl) {
+    crownRowEl.classList.toggle('hidden', !fishingState.crownUnlocked);
+  }
+  if (crownLockBadgeEl) {
+    crownLockBadgeEl.classList.add('hidden');
+  }
+  if (swWearCrownEl) {
+    swWearCrownEl.classList.toggle('hidden', !fishingState.crownUnlocked);
+    setToggleSwitch('sw-wear-crown', Boolean(fishingState.crownUnlocked && fishingState.wearCrown));
+  }
+  const hasGoldRod = Boolean(fishingState.goldRodUnlocked || fishingState.crownUnlocked);
+  const usingGoldRod = Boolean(hasGoldRod && fishingState.useGoldRod);
+  if (goldRodFishingRowEl) {
+    goldRodFishingRowEl.classList.toggle('hidden', !hasGoldRod);
+  }
+  if (swUseGoldRodFishingEl) {
+    setToggleSwitch('sw-use-gold-rod-fishing', usingGoldRod);
+  }
+
+  // Casts badge & typing progress
+  const casts = Math.max(0, Math.floor(fishingState.fishingCasts));
+  if (fishingCastsBadgeEl) {
+    if (FISHING_UNLIMITED_CASTS_TEST) {
+      fishingCastsBadgeEl.textContent = t('menu.fishing_casts_unlimited');
+      fishingCastsBadgeEl.classList.remove('is-empty');
+    } else {
+      fishingCastsBadgeEl.textContent = t('menu.fishing_casts_left', { count: casts });
+      fishingCastsBadgeEl.classList.toggle('is-empty', casts <= 0);
+    }
+  }
+
+  // Typing-to-cast opt-in switch & progress bar (strictly off by default)
+  const typingEnabled = Boolean(fishingState.typingCountEnabled);
+  setToggleSwitch('sw-fishing-typing', typingEnabled);
+  if (fishingProgressBoxEl) {
+    fishingProgressBoxEl.classList.toggle('hidden', !typingEnabled);
+  }
+  const keysPerCast = Math.max(1, Math.floor(fishingState.keysPerCast || KEYS_PER_FISHING_CAST));
+  const prog = Math.max(0, Math.min(keysPerCast, Math.floor(fishingState.typingProgress)));
+  const pct = Math.min(100, Math.max(0, (prog / keysPerCast) * 100));
+  if (menuTypingFillEl) {
+    menuTypingFillEl.style.width = `${pct.toFixed(1)}%`;
+  }
+  if (menuTypingTextEl) {
+    menuTypingTextEl.textContent = t('menu.fishing_typing_progress', {
+      progress: prog,
+      total: keysPerCast,
+    });
+  }
+
+  // Primary Fishing CTA
+  if (btnToggleFishingEl) {
+    btnToggleFishingEl.classList.toggle('is-active', fishingState.active);
+    btnToggleFishingEl.setAttribute('aria-pressed', fishingState.active ? 'true' : 'false');
+  }
+  if (btnToggleFishingLabelEl) {
+    btnToggleFishingLabelEl.textContent = fishingState.active
+      ? t('menu.fishing_stop_btn')
+      : t('menu.fishing_start_btn');
+  }
+
+  // Reel & Play mode segments
+  document.querySelectorAll<HTMLButtonElement>('[data-fishreel]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.fishreel === fishingState.reelMode);
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-fishplay]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.fishplay === fishingState.playMode);
+  });
+
+  // 4-item Trophy / Dex strip
+  const drumstickN = fishingState.dexCounts.drumstick;
+  const salmonN = fishingState.dexCounts.salmon;
+  const lobsterN = fishingState.dexCounts.lobster;
+  if (dexPillDrumstickEl) {
+    dexPillDrumstickEl.textContent = t('menu.fishing_dex_drumstick', { count: drumstickN });
+    dexPillDrumstickEl.classList.toggle('has-count', drumstickN > 0);
+  }
+  if (dexPillSalmonEl) {
+    dexPillSalmonEl.textContent = t('menu.fishing_dex_salmon', { count: salmonN });
+    dexPillSalmonEl.classList.toggle('has-count', salmonN > 0);
+  }
+  if (dexPillLobsterEl) {
+    dexPillLobsterEl.textContent = t('menu.fishing_dex_lobster', { count: lobsterN });
+    dexPillLobsterEl.classList.toggle('has-count', lobsterN > 0);
+  }
+  if (fishDexStripEl) {
+    fishDexStripEl.classList.toggle('has-crown', fishingState.crownUnlocked);
+  }
+  if (dexPillCrownEl) {
+    const hasGoldRod = Boolean(fishingState.goldRodUnlocked || fishingState.crownUnlocked);
+    dexPillCrownEl.textContent = hasGoldRod
+      ? t('menu.fishing_dex_crown_rod')
+      : t('menu.fishing_dex_crown_owned');
+    dexPillCrownEl.title = hasGoldRod ? t('menu.fishing_dex_crown_rod_tip') : '';
+    dexPillCrownEl.classList.toggle('hidden', !fishingState.crownUnlocked);
+    dexPillCrownEl.classList.toggle('is-unlocked', fishingState.crownUnlocked);
+  }
+
+  // 3-Flavor ready-to-feed cat treat stock (caught fish auto-converts directly)
+  const chickenStock = fishingState.treatBag.chicken + fishingState.ingredients.chicken;
+  const salmonStock = fishingState.treatBag.salmon + fishingState.ingredients.salmon;
+  const lobsterStock = fishingState.treatBag.lobster + fishingState.ingredients.lobster;
+  if (treatMetaChickenEl) {
+    treatMetaChickenEl.textContent = `×${chickenStock}`;
+  }
+  if (treatMetaSalmonEl) {
+    treatMetaSalmonEl.textContent = `×${salmonStock}`;
+  }
+  if (treatMetaLobsterEl) {
+    treatMetaLobsterEl.textContent = `×${lobsterStock}`;
+  }
+
+  // Feed action button
+  const selectedStock = fishingState.treatBag[activeFlavor] + fishingState.ingredients[activeFlavor];
+  const canFeed = selectedStock >= 1;
+  if (btnFeedTreatEl) {
+    btnFeedTreatEl.disabled = !canFeed;
+    btnFeedTreatEl.classList.toggle('is-empty', !canFeed);
+  }
+  if (btnFeedTreatLabelEl) {
+    btnFeedTreatLabelEl.textContent = canFeed
+      ? t('menu.treat_feed_action')
+      : t('menu.treat_feed_empty');
+  }
+}
+
 function syncInteractCollapseUI(): void {
   const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(settings.keyboardLayout);
   const kbLabelKey =
@@ -531,6 +985,22 @@ function syncInteractCollapseUI(): void {
         : kbLayout === 'macbook'
           ? 'menu.kb_macbook'
           : 'menu.kb_65_short';
+  if (styleSummaryPillEl) {
+    const modeLabel =
+      isAnimeSpriteSkinId(settings.catBreed) || settings.renderMode === '2d'
+        ? t('menu.render_2d_short')
+        : t('menu.render_3d_short');
+    const extras: string[] = [];
+    if (!isAnimeSpriteSkinId(settings.catBreed)) {
+      if (settings.headphoneMode === 'on') extras.push('🎧');
+      if (fishingState.crownUnlocked && fishingState.wearCrown) extras.push('👑');
+    } else if (fishingState.crownUnlocked && fishingState.wearCrown) {
+      extras.push('👑');
+    }
+    styleSummaryPillEl.textContent = extras.length > 0 ? `${modeLabel} · ${extras.join('')}` : modeLabel;
+    styleSummaryPillEl.classList.toggle('hidden', !interactCollapsed.style);
+  }
+
   const orientKey = settings.keyboardOrientation === 'viewer' ? 'menu.kb_viewer' : 'menu.kb_cat';
   if (kbSummaryPillEl) {
     kbSummaryPillEl.textContent = `${t(kbLabelKey)} · ${t(orientKey)}`;
@@ -556,6 +1026,37 @@ function syncInteractCollapseUI(): void {
     emotionsSummaryPillEl.classList.toggle('hidden', !interactCollapsed.emotions);
   }
 
+  if (audioSummaryPillEl) {
+    const volPct = Math.round(normalizeVolume(settings.soundVolume) * 100);
+    audioSummaryPillEl.textContent = settings.soundMuted
+      ? `🔇 ${t('menu.muted_short')}`
+      : `🔊 ${volPct}%`;
+    audioSummaryPillEl.classList.toggle('hidden', !interactCollapsed.audio);
+  }
+
+  if (companionSummaryPillEl) {
+    companionSummaryPillEl.textContent =
+      settings.privacyPasswordGuard !== false
+        ? t('menu.summary_privacy_on')
+        : t('menu.summary_privacy_off');
+    companionSummaryPillEl.classList.toggle('hidden', !interactCollapsed.companion);
+  }
+
+  if (startupSummaryPillEl) {
+    let label: string;
+    if (petRuntimeStatus.pausedGuard) {
+      label = t('menu.summary_startup_paused');
+    } else if (settings.autostart && settings.autostartAdmin) {
+      label = t('menu.summary_startup_admin');
+    } else if (settings.autostart) {
+      label = t('menu.summary_startup_auto');
+    } else {
+      label = t('menu.summary_startup_manual');
+    }
+    startupSummaryPillEl.textContent = label;
+    startupSummaryPillEl.classList.toggle('hidden', !interactCollapsed.startup);
+  }
+
   (Object.keys(interactCollapsed) as InteractSectionId[]).forEach((sectionId) => {
     const collapsed = interactCollapsed[sectionId];
     const card = document.querySelector<HTMLElement>(`[data-collapse-card="${sectionId}"]`);
@@ -565,9 +1066,8 @@ function syncInteractCollapseUI(): void {
   });
 }
 
-function normalizeTreatFlavor(raw: string | undefined): TreatFlavor {
-  if (raw === 'chicken' || raw === 'salmon' || raw === 'bonito') return raw;
-  return 'tuna';
+function normalizeTreatFlavor(raw: string | undefined): FishingTreatFlavor {
+  return normalizeFishingTreatFlavor(raw);
 }
 
 function setToggleSwitch(id: string, on: boolean): void {
@@ -577,9 +1077,71 @@ function setToggleSwitch(id: string, on: boolean): void {
   el.setAttribute('aria-checked', on ? 'true' : 'false');
 }
 
+function syncPetRuntimeUI(): void {
+  setToggleSwitch('sw-pet-visible', petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard);
+  setToggleSwitch('sw-pause-guard', petRuntimeStatus.pausedGuard);
+  syncInteractCollapseUI();
+
+  if (petStatusBannerEl) {
+    const showBanner = petRuntimeStatus.pausedGuard || !petRuntimeStatus.visible;
+    petStatusBannerEl.classList.toggle('hidden', !showBanner);
+    petStatusBannerEl.classList.toggle('is-paused', petRuntimeStatus.pausedGuard);
+    if (petStatusTextEl) {
+      const statusText = t(
+        petRuntimeStatus.pausedGuard ? 'menu.pet_paused_banner' : 'menu.pet_hidden_banner',
+      );
+      petStatusTextEl.textContent = statusText;
+      petStatusTextEl.title = statusText;
+    }
+    if (btnPetStatusRestoreEl) {
+      btnPetStatusRestoreEl.textContent = t(
+        petRuntimeStatus.pausedGuard ? 'menu.resume_pet_btn' : 'menu.show_pet_btn',
+      );
+    }
+  }
+}
+
+function syncDisplaySelectTooltip(): void {
+  if (!displaySelectEl) return;
+  const selectedOpt = displaySelectEl.options[displaySelectEl.selectedIndex];
+  displaySelectEl.title = selectedOpt?.textContent ?? '';
+}
+
+function syncDisplaySelectorUI(): void {
+  if (!displaySelectRowEl || !displaySelectEl) return;
+  const shouldShow =
+    displaySelectorState.supported &&
+    (displaySelectorState.displays.length > 1 || Boolean(displaySelectorState.selectedId));
+  displaySelectRowEl.classList.toggle('hidden', !shouldShow);
+  if (!shouldShow) {
+    displaySelectEl.title = '';
+    return;
+  }
+
+  const currentVal = displaySelectorState.selectedId ?? '';
+  displaySelectEl.innerHTML = '';
+
+  const freeOpt = document.createElement('option');
+  freeOpt.value = '';
+  freeOpt.textContent = t('menu.display_free');
+  displaySelectEl.appendChild(freeOpt);
+
+  for (const d of displaySelectorState.displays) {
+    const opt = document.createElement('option');
+    opt.value = d.id;
+    const role = d.primary ? t('menu.display_primary') : t('menu.display_nth', { n: d.index });
+    opt.textContent = d.name ? `${d.name} (${role})` : role;
+    displaySelectEl.appendChild(opt);
+  }
+
+  displaySelectEl.value = currentVal;
+  syncDisplaySelectTooltip();
+}
+
 function syncUI(): void {
   setActiveLocale(settings.language, resolvedBackendLocale);
   applyDomTranslations();
+  syncCustomBilingualLabels();
 
   if (lockKbdEl) {
     lockKbdEl.textContent = isMacPlatform() ? 'Option' : 'Alt';
@@ -611,6 +1173,8 @@ function syncUI(): void {
   if (autostartAdminWrapEl) {
     autostartAdminWrapEl.classList.toggle('hidden', !adminStatus.supported);
   }
+  syncPetRuntimeUI();
+  syncDisplaySelectorUI();
   setToggleSwitch('sw-mcp', settings.mcpEnabled);
   setToggleSwitch('sw-obs', Boolean(settings.obsEnabled));
   setToggleSwitch('sw-obs-hide', Boolean(settings.obsEnabled && settings.obsHidePet));
@@ -624,15 +1188,38 @@ function syncUI(): void {
 
   const adminText = t(adminStatus.elevated ? 'menu.admin_ready' : 'menu.admin_restart');
   const macDiagText = t('menu.mac_input_diag');
-  const showHeaderShield = adminStatus.supported || Boolean(adminStatus.macInputDiag);
+  const waylandDiagText = t('menu.wayland_input_hint');
+  const showWaylandDiag = !adminStatus.supported && !adminStatus.macInputDiag && Boolean(adminStatus.linuxWaylandInputHint);
+  const showHeaderShield = adminStatus.supported || Boolean(adminStatus.macInputDiag) || showWaylandDiag;
   if (btnHeaderAdminEl) {
     btnHeaderAdminEl.classList.toggle('hidden', !showHeaderShield);
     btnHeaderAdminEl.classList.toggle('is-elevated', adminStatus.supported && adminStatus.elevated);
     btnHeaderAdminEl.disabled = adminStatus.supported && adminStatus.elevated;
-    btnHeaderAdminEl.dataset.action = adminStatus.supported ? 'restart-admin' : 'mac-input-diag';
-    const headerTip = adminStatus.supported ? adminText : macDiagText;
+    btnHeaderAdminEl.dataset.action = adminStatus.supported
+      ? 'restart-admin'
+      : adminStatus.macInputDiag
+        ? 'mac-input-diag'
+        : 'wayland-input-hint';
+    const headerTip = adminStatus.supported
+      ? adminText
+      : adminStatus.macInputDiag
+        ? macDiagText
+        : waylandDiagText;
     btnHeaderAdminEl.title = headerTip;
     btnHeaderAdminEl.setAttribute('aria-label', headerTip);
+  }
+  if (btnFooterAdminEl) {
+    btnFooterAdminEl.classList.toggle('hidden', !adminStatus.supported);
+    btnFooterAdminEl.classList.toggle('is-elevated', adminStatus.elevated);
+    btnFooterAdminEl.disabled = adminStatus.elevated;
+    btnFooterAdminEl.title = adminText;
+    btnFooterAdminEl.setAttribute('aria-label', adminText);
+  }
+  if (footerAdminLabelEl) {
+    footerAdminLabelEl.textContent = t(adminStatus.elevated ? 'menu.admin_pill_ready' : 'menu.admin_pill');
+  }
+  if (sysAdminBannerEl) {
+    sysAdminBannerEl.classList.toggle('hidden', !showHeaderShield);
   }
   if (btnRestartAdminEl) {
     btnRestartAdminEl.classList.toggle('hidden', !adminStatus.supported);
@@ -644,11 +1231,13 @@ function syncUI(): void {
     adminRestartLabelEl.textContent = adminText;
   }
   if (btnMacInputDiagEl) {
-    btnMacInputDiagEl.classList.toggle('hidden', !adminStatus.macInputDiag);
-    btnMacInputDiagEl.title = macDiagText;
+    const showDiagBtn = Boolean(adminStatus.macInputDiag) || showWaylandDiag;
+    btnMacInputDiagEl.classList.toggle('hidden', !showDiagBtn);
+    btnMacInputDiagEl.dataset.action = adminStatus.macInputDiag ? 'mac-input-diag' : 'wayland-input-hint';
+    btnMacInputDiagEl.title = adminStatus.macInputDiag ? macDiagText : waylandDiagText;
   }
   if (macInputDiagLabelEl) {
-    macInputDiagLabelEl.textContent = macDiagText;
+    macInputDiagLabelEl.textContent = adminStatus.macInputDiag ? macDiagText : waylandDiagText;
   }
 
   // Conditionally reveal MCP, OBS & Live Capture bodies only when enabled
@@ -671,6 +1260,10 @@ function syncUI(): void {
       : 'blue';
   document.querySelectorAll<HTMLButtonElement>('[data-livechroma]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.livechroma === liveChromaColor);
+  });
+  const obsEyeAnchor = normalizeObsEyeAnchor(settings.obsEyeAnchor);
+  document.querySelectorAll<HTMLSelectElement>('[data-obs-eye-anchor-select]').forEach((sel) => {
+    sel.value = obsEyeAnchor;
   });
 
   const obsHint = document.getElementById('obs-copy-hint');
@@ -710,7 +1303,7 @@ function syncUI(): void {
     btn.classList.toggle('active', btn.dataset.kborient === kbOrient);
   });
 
-  const fpsCap = settings.fpsCap === 30 ? '30' : '0';
+  const fpsCap = settings.fpsCap === 30 ? '30' : settings.fpsCap === 60 ? '60' : '0';
   document.querySelectorAll<HTMLButtonElement>('[data-fpscap]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.fpscap === fpsCap);
   });
@@ -777,13 +1370,48 @@ function syncUI(): void {
   });
 
   const isDafeiyu = isAnimeSpriteSkinId(settings.catBreed);
-  document.getElementById('style-card')?.classList.toggle('hidden', isDafeiyu);
+  document.getElementById('style-card')?.classList.toggle('hidden', isDafeiyu && !fishingState.crownUnlocked);
+  const curBreedId = (settings.catBreed || 'black').trim();
+  const activeTagEntry: CatNameTagEntry = resolveCatNameTagEntry(
+    curBreedId,
+    settings.catNameTags,
+    activeCat?.name,
+    activeCat?.builtin !== false,
+  );
+  const breedSwitched = lastSyncedTagBreed !== curBreedId;
+  lastSyncedTagBreed = curBreedId;
   document.getElementById('render-mode-row')?.classList.toggle('hidden', isDafeiyu);
   document.getElementById('treat-card')?.classList.toggle('hidden', isDafeiyu);
   const collarRowEl = document.getElementById('collar-row');
   if (collarRowEl) {
-    collarRowEl.classList.toggle('hidden', renderMode === '2d' || isDafeiyu);
+    collarRowEl.classList.toggle('hidden', isDafeiyu);
   }
+  if (nameTagSwitch) nameTagSwitch.checked = !activeTagEntry.hidden;
+  if (nameTagInputEl?.parentElement) nameTagInputEl.parentElement.hidden = !!activeTagEntry.hidden;
+  if (nameTagRowEl) {
+    nameTagRowEl.classList.toggle('hidden', isDafeiyu);
+  }
+  if (
+    nameTagInputEl &&
+    (breedSwitched || (!nameTagComposing && document.activeElement !== nameTagInputEl))
+  ) {
+    nameTagInputEl.value = activeTagEntry.name;
+  }
+  if (nameTagClearBtnEl) {
+    const displayedVal = nameTagInputEl ? nameTagInputEl.value.trim() : activeTagEntry.name;
+    nameTagClearBtnEl.classList.toggle('hidden', displayedVal.length === 0);
+  }
+  if (nameTagMatRowEl) {
+    nameTagMatRowEl.classList.toggle(
+      'hidden',
+      isDafeiyu || !!activeTagEntry.hidden || activeTagEntry.name.length === 0 || collarColor === 'none',
+    );
+  }
+  document.querySelectorAll<HTMLButtonElement>('[data-tagmat]').forEach((btn) => {
+    const isActive = btn.dataset.tagmat === activeTagEntry.material;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
+  });
 
   const headphoneMode =
     settings.headphoneMode === 'auto' || settings.headphoneMode === 'on'
@@ -821,12 +1449,21 @@ function syncUI(): void {
   document.querySelectorAll<HTMLButtonElement>('[data-eyegazemode]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.eyegazemode === eyeGazeMode);
   });
+  const hoverFadeMode: 'off' | 'ctrl' | 'locked' =
+    settings.hoverFadeMode === 'ctrl' || settings.hoverFadeMode === 'locked'
+      ? settings.hoverFadeMode
+      : 'off';
+  document.querySelectorAll<HTMLButtonElement>('[data-hoverfade]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.hoverfade === hoverFadeMode);
+  });
   document.getElementById('eye-gaze-row')?.classList.toggle('hidden', isDafeiyu);
   document.getElementById('eye-gaze-divider')?.classList.toggle('hidden', isDafeiyu);
   const gamepadRowEl = document.getElementById('gamepad-row');
   if (gamepadRowEl) {
     gamepadRowEl.classList.toggle('hidden', isDafeiyu);
   }
+
+  syncFishingUI();
 
   const headerEl = document.getElementById('menu-header');
   if (headerEl && activeCat) {
@@ -843,6 +1480,7 @@ async function applySettingsPatch(patch: Partial<AppSettings>): Promise<void> {
   const seq = ++settingsPatchSeq;
   settings = { ...settings, ...patch };
   syncUI();
+  if (!inTauriMode) return;
   try {
     const updated = await invoke<AppSettings>('update_settings', { patch: settings });
     if (seq !== settingsPatchSeq) return;
@@ -1012,7 +1650,7 @@ async function triggerManualUpdateCheck(): Promise<void> {
     }
   } catch {
     updateBusy = false;
-    renderFooterUpdateState('⚠ Retry', false);
+    renderFooterUpdateState(t('menu.update_retry'), false);
     setTimeout(() => {
       renderFooterUpdateState();
     }, 2200);
@@ -1020,7 +1658,7 @@ async function triggerManualUpdateCheck(): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
-  if (isMacPlatform()) {
+  if (!isWindowsPlatform()) {
     const shortcutBtn = document.getElementById('btn-desktop-shortcut');
     if (shortcutBtn) shortcutBtn.classList.add('hidden');
     const actionRow = document.getElementById('sys-action-row');
@@ -1056,17 +1694,32 @@ async function bootstrap(): Promise<void> {
     }
 
     const target = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-action], [data-emotion], [data-treatflavor], [data-breed], [data-rendermode], [data-collar], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma]',
+      '[data-action], [data-emotion], [data-treatflavor], [data-fishreel], [data-fishplay], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma]',
     );
     if (!target) return;
 
     void initReadyPromise.then(() => {
+      const fishReelAttr = target.dataset.fishreel;
+      if (fishReelAttr === 'bar' || fishReelAttr === 'wheel') {
+        fishingState.reelMode = fishReelAttr;
+        syncFishingUI();
+        void sendFishingCommand({ action: 'set-reel-mode', mode: fishReelAttr });
+        return;
+      }
+
+      const fishPlayAttr = target.dataset.fishplay;
+      if (fishPlayAttr === 'companion' || fishPlayAttr === 'manual') {
+        fishingState.playMode = fishPlayAttr;
+        syncFishingUI();
+        void sendFishingCommand({ action: 'set-play-mode', mode: fishPlayAttr });
+        return;
+      }
+
       const treatFlavorAttr = target.dataset.treatflavor;
       if (
-        treatFlavorAttr === 'tuna' ||
         treatFlavorAttr === 'chicken' ||
         treatFlavorAttr === 'salmon' ||
-        treatFlavorAttr === 'bonito'
+        treatFlavorAttr === 'lobster'
       ) {
         void applySettingsPatch({ treatFlavor: treatFlavorAttr });
         return;
@@ -1087,8 +1740,8 @@ async function bootstrap(): Promise<void> {
       }
 
       const fpsAttr = target.dataset.fpscap;
-      if (fpsAttr === '0' || fpsAttr === '30') {
-        void applySettingsPatch({ fpsCap: fpsAttr === '30' ? 30 : 0 });
+      if (fpsAttr === '0' || fpsAttr === '30' || fpsAttr === '60') {
+        void applySettingsPatch({ fpsCap: fpsAttr === '30' ? 30 : fpsAttr === '60' ? 60 : 0 });
         return;
       }
 
@@ -1116,6 +1769,12 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
+      const hoverFadeAttr = target.dataset.hoverfade;
+      if (hoverFadeAttr === 'off' || hoverFadeAttr === 'ctrl' || hoverFadeAttr === 'locked') {
+        void applySettingsPatch({ hoverFadeMode: hoverFadeAttr });
+        return;
+      }
+
       const renderModeAttr = target.dataset.rendermode;
       if (renderModeAttr === '2d' || renderModeAttr === '3d') {
         void applySettingsPatch({ renderMode: renderModeAttr });
@@ -1131,6 +1790,27 @@ async function bootstrap(): Promise<void> {
         collarAttr === 'green'
       ) {
         void applySettingsPatch({ collarColor: collarAttr });
+        return;
+      }
+
+      const tagMatAttr = target.dataset.tagmat;
+      if (isNameTagMaterial(tagMatAttr)) {
+        const curId = (settings.catBreed || 'black').trim();
+        if (!isAnimeSpriteSkinId(curId)) {
+          const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
+          const curEntry = resolveCatNameTagEntry(
+            curId,
+            settings.catNameTags,
+            activeCat?.name,
+            activeCat?.builtin !== false,
+          );
+          void applySettingsPatch({
+            catNameTags: {
+              ...(settings.catNameTags ?? {}),
+              [curId]: { ...curEntry, material: tagMatAttr },
+            },
+          });
+        }
         return;
       }
 
@@ -1171,6 +1851,11 @@ async function bootstrap(): Promise<void> {
 
       const breedAttr = target.dataset.breed;
       if (breedAttr) {
+        if (nameTagDebounceTimer !== null) {
+          window.clearTimeout(nameTagDebounceTimer);
+          nameTagDebounceTimer = null;
+        }
+        nameTagComposing = false;
         void applySettingsPatch({ catBreed: breedAttr });
         return;
       }
@@ -1213,6 +1898,34 @@ async function bootstrap(): Promise<void> {
           break;
         case 'toggle-top':
           void applySettingsPatch({ alwaysOnTop: !settings.alwaysOnTop });
+          break;
+        case 'restore-pet-status':
+          void invoke<PetRuntimeStatus>('set_pet_visible_from_menu', { visible: true })
+            .then((next) => {
+              petRuntimeStatus = next;
+              syncPetRuntimeUI();
+            })
+            .catch(() => {});
+          break;
+        case 'toggle-pet-visible': {
+          const currentlyVisible = petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard;
+          void invoke<PetRuntimeStatus>('set_pet_visible_from_menu', {
+            visible: !currentlyVisible,
+          })
+            .then((next) => {
+              petRuntimeStatus = next;
+              syncPetRuntimeUI();
+            })
+            .catch(() => {});
+          break;
+        }
+        case 'toggle-pause-guard':
+          void invoke<PetRuntimeStatus>('toggle_pause_guard_from_menu')
+            .then((next) => {
+              petRuntimeStatus = next;
+              syncPetRuntimeUI();
+            })
+            .catch(() => {});
           break;
         case 'toggle-yield-fullscreen':
           void applySettingsPatch({ yieldOnFullscreen: !settings.yieldOnFullscreen });
@@ -1275,10 +1988,39 @@ async function bootstrap(): Promise<void> {
         case 'open-tail-picker':
           void invoke('open_tail_picker_from_menu');
           break;
-        case 'feed-treat':
-          void invoke('start_treat_feed_from_menu', {
-            flavor: normalizeTreatFlavor(settings.treatFlavor),
-          }).catch(() => {});
+        case 'toggle-fishing':
+          void sendFishingCommand({ action: fishingState.active ? 'stop' : 'start' });
+          break;
+        case 'toggle-fishing-typing': {
+          const nextEnabled = !fishingState.typingCountEnabled;
+          fishingState.typingCountEnabled = nextEnabled;
+          syncFishingUI();
+          void sendFishingCommand({ action: 'set-typing-count', enabled: nextEnabled });
+          break;
+        }
+        case 'feed-treat': {
+          const flavor = normalizeTreatFlavor(settings.treatFlavor);
+          if (fishingState.treatBag[flavor] >= 1 || fishingState.ingredients[flavor] >= 1) {
+            void sendFishingCommand({ action: 'feed-treat', flavor });
+          }
+          break;
+        }
+        case 'toggle-wear-crown':
+          if (fishingState.crownUnlocked) {
+            const nextWear = !fishingState.wearCrown;
+            fishingState.wearCrown = nextWear;
+            syncFishingUI();
+            void sendFishingCommand({ action: 'toggle-crown', wear: nextWear });
+          }
+          break;
+        case 'toggle-gold-rod':
+          if (fishingState.goldRodUnlocked || fishingState.crownUnlocked) {
+            const nextUse = !fishingState.useGoldRod;
+            fishingState.goldRodUnlocked = true;
+            fishingState.useGoldRod = nextUse;
+            syncFishingUI();
+            void sendFishingCommand({ action: 'toggle-gold-rod', use: nextUse });
+          }
           break;
         case 'restart-admin':
           if (adminStatus.supported && !adminStatus.elevated) {
@@ -1290,6 +2032,33 @@ async function bootstrap(): Promise<void> {
           if (adminStatus.macInputDiag) {
             closeMenu();
             void invoke('diagnose_macos_input').catch(() => {});
+          }
+          break;
+        case 'wayland-input-hint':
+          if (adminStatus.linuxWaylandInputHint) {
+            const cmd = 'sudo usermod -aG input "$USER"';
+            const copyPromise = navigator.clipboard?.writeText
+              ? navigator.clipboard.writeText(cmd)
+              : Promise.resolve().then(() => {
+                  const ta = document.createElement('textarea');
+                  ta.value = cmd;
+                  ta.style.position = 'fixed';
+                  ta.style.opacity = '0';
+                  document.body.appendChild(ta);
+                  ta.select();
+                  document.execCommand('copy');
+                  document.body.removeChild(ta);
+                });
+            void copyPromise.then(() => {
+              if (macInputDiagLabelEl) {
+                macInputDiagLabelEl.textContent = `✓ ${t('menu.copied_hint')} (${cmd})`;
+                window.setTimeout(() => {
+                  if (macInputDiagLabelEl && adminStatus.linuxWaylandInputHint) {
+                    macInputDiagLabelEl.textContent = t('menu.wayland_input_hint');
+                  }
+                }, 2600);
+              }
+            }).catch(() => {});
           }
           break;
         case 'desktop-shortcut':
@@ -1317,18 +2086,196 @@ async function bootstrap(): Promise<void> {
     });
   }
 
+  document.querySelectorAll<HTMLSelectElement>('[data-obs-eye-anchor-select]').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      void initReadyPromise.then(() => {
+        void applySettingsPatch({ obsEyeAnchor: normalizeObsEyeAnchor(sel.value) });
+      });
+    });
+  });
+
+  if (displaySelectEl) {
+    displaySelectEl.addEventListener('change', () => {
+      syncDisplaySelectTooltip();
+      const nextId = displaySelectEl.value || null;
+      void initReadyPromise.then(() =>
+        invoke<DisplaySelectorState>('select_display_from_menu', { displayId: nextId })
+          .then((next) => {
+            displaySelectorState = next;
+            syncDisplaySelectorUI();
+          })
+          .catch(() => {}),
+      );
+    });
+  }
+
+  const commitNameTagInput = (immediate: boolean) => {
+    if (!nameTagInputEl) return;
+    if (nameTagClearBtnEl) {
+      nameTagClearBtnEl.classList.toggle('hidden', nameTagInputEl.value.trim().length === 0);
+    }
+    if (nameTagDebounceTimer !== null) {
+      window.clearTimeout(nameTagDebounceTimer);
+      nameTagDebounceTimer = null;
+    }
+    const flush = () => {
+      nameTagDebounceTimer = null;
+      const curId = (settings.catBreed || 'black').trim();
+      if (isAnimeSpriteSkinId(curId)) return;
+      const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
+      const curEntry = resolveCatNameTagEntry(
+        curId,
+        settings.catNameTags,
+        activeCat?.name,
+        activeCat?.builtin !== false,
+      );
+      const clean = sanitizeTagName(nameTagInputEl.value);
+      if (clean === curEntry.name) {
+        return;
+      }
+      const curCollar =
+        settings.collarColor === 'red' ||
+        settings.collarColor === 'blue' ||
+        settings.collarColor === 'pink' ||
+        settings.collarColor === 'green'
+          ? settings.collarColor
+          : 'none';
+      const nextTags: CatNameTagMap = {
+        ...(settings.catNameTags ?? {}),
+        [curId]: { ...curEntry, name: clean },
+      };
+      const patch: Partial<AppSettings> = { catNameTags: nextTags };
+      if (clean.length > 0 && curCollar === 'none') {
+        patch.collarColor = 'red';
+      }
+      void initReadyPromise.then(() => applySettingsPatch(patch));
+    };
+    if (immediate) {
+      flush();
+    } else {
+      nameTagDebounceTimer = window.setTimeout(flush, 150);
+    }
+  };
+
+  nameTagSwitch?.addEventListener('change', () => {
+    const hidden = !nameTagSwitch.checked;
+    void initReadyPromise.then(() => {
+      const id = settings.catBreed || 'black';
+      const cat = catList.find((c) => c.id === id);
+      const entry = resolveCatNameTagEntry(id, settings.catNameTags, cat?.name, cat?.builtin !== false);
+      return applySettingsPatch({
+        catNameTags: { ...settings.catNameTags, [id]: { ...entry, hidden } },
+      });
+    });
+  });
+
+  if (nameTagInputEl) {
+    nameTagInputEl.addEventListener('compositionstart', () => {
+      nameTagComposing = true;
+    });
+    nameTagInputEl.addEventListener('compositionend', () => {
+      nameTagComposing = false;
+      commitNameTagInput(true);
+    });
+    nameTagInputEl.addEventListener('input', () => {
+      if (nameTagComposing) {
+        if (nameTagClearBtnEl) {
+          nameTagClearBtnEl.classList.toggle('hidden', nameTagInputEl.value.trim().length === 0);
+        }
+        return;
+      }
+      commitNameTagInput(false);
+    });
+    nameTagInputEl.addEventListener('blur', () => {
+      if (nameTagComposing) return;
+      const clean = sanitizeTagName(nameTagInputEl.value);
+      nameTagInputEl.value = clean;
+      commitNameTagInput(true);
+    });
+    nameTagInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing && !nameTagComposing) {
+        e.preventDefault();
+        const clean = sanitizeTagName(nameTagInputEl.value);
+        nameTagInputEl.value = clean;
+        commitNameTagInput(true);
+        nameTagInputEl.blur();
+      } else if (e.key === 'Escape') {
+        e.stopPropagation();
+        if (!e.isComposing && !nameTagComposing) {
+          nameTagInputEl.blur();
+        }
+      }
+    });
+  }
+
+  if (nameTagClearBtnEl) {
+    nameTagClearBtnEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (nameTagDebounceTimer !== null) {
+        window.clearTimeout(nameTagDebounceTimer);
+        nameTagDebounceTimer = null;
+      }
+      nameTagComposing = false;
+      if (nameTagInputEl) {
+        nameTagInputEl.value = '';
+      }
+      const curId = (settings.catBreed || 'black').trim();
+      if (isAnimeSpriteSkinId(curId)) return;
+      const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
+      const curEntry = resolveCatNameTagEntry(
+        curId,
+        settings.catNameTags,
+        activeCat?.name,
+        activeCat?.builtin !== false,
+      );
+      void initReadyPromise.then(() =>
+        applySettingsPatch({
+          catNameTags: {
+            ...(settings.catNameTags ?? {}),
+            [curId]: { ...curEntry, name: '' },
+          },
+        }),
+      );
+    });
+  }
+
   let inTauri = true;
   try {
-    const [loadedSettings, loadedCats, ver, cachedUpd, resolvedLoc, loadedAdmin] = await Promise.all([
+    const [
+      loadedSettings,
+      loadedCats,
+      ver,
+      cachedUpd,
+      resolvedLoc,
+      loadedAdmin,
+      loadedRuntime,
+      loadedDisplays,
+      loadedFishing,
+    ] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
       invoke<string>('get_app_version'),
       invoke<UpdateInfo | null>('get_cached_update_info').catch(() => null),
       invoke<string>('get_resolved_locale').catch(() => ''),
       invoke<AdminStatus>('get_admin_status').catch(() => ({ supported: false, elevated: false })),
+      invoke<PetRuntimeStatus>('get_pet_runtime_status').catch(() => ({
+        visible: true,
+        pausedGuard: false,
+      })),
+      invoke<DisplaySelectorState>('get_display_selector_state').catch(() => ({
+        supported: false,
+        selectedId: null,
+        displays: [],
+      })),
+      invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
     ]);
     settings = loadedSettings;
     adminStatus = loadedAdmin;
+    petRuntimeStatus = loadedRuntime;
+    displaySelectorState = loadedDisplays;
+    if (loadedFishing) {
+      applyFishingSnapshot(loadedFishing);
+    }
     if (Array.isArray(loadedCats) && loadedCats.length > 0) {
       catList = loadedCats;
     }
@@ -1344,10 +2291,13 @@ async function bootstrap(): Promise<void> {
   } catch (err) {
     inTauri = false;
     console.warn('Running menu outside Tauri IPC:', err);
-    // Allow static browser layout verification via ?lang=en-US&tab=system&obs=1&tail=custom
+    // Allow static browser layout verification via ?lang=en-US&tab=fishing&fishing=1&crown=1
     const params = new URLSearchParams(window.location.search);
     const qLang = params.get('lang');
-    if (qLang) settings.language = qLang;
+    if (qLang) {
+      settings.language = qLang;
+      setActiveLocale(settings.language, resolvedBackendLocale);
+    }
     if (params.get('obs') === '1') settings.obsEnabled = true;
     if (params.get('live') === '1') settings.liveCaptureEnabled = true;
     if (params.get('mcp') === '0') settings.mcpEnabled = false;
@@ -1357,18 +2307,94 @@ async function bootstrap(): Promise<void> {
     }
     const qBreed = params.get('breed');
     if (qBreed) settings.catBreed = qBreed;
+    const qMode = params.get('mode');
+    if (qMode === '2d' || qMode === '3d') settings.renderMode = qMode;
+    const qCollar = params.get('collar');
+    if (
+      qCollar === 'none' ||
+      qCollar === 'red' ||
+      qCollar === 'blue' ||
+      qCollar === 'pink' ||
+      qCollar === 'green'
+    ) {
+      settings.collarColor = qCollar;
+    }
+    const qNameTag = params.get('nametag');
+    const qTagMat = params.get('tagmat');
+    if (qNameTag !== null || isNameTagMaterial(qTagMat)) {
+      const targetId = (settings.catBreed || 'black').trim();
+      const baseEntry = resolveCatNameTagEntry(targetId, settings.catNameTags);
+      const nextName = qNameTag !== null ? sanitizeTagName(qNameTag) : baseEntry.name;
+      const nextMat = isNameTagMaterial(qTagMat) ? qTagMat : baseEntry.material;
+      settings.catNameTags = {
+        ...(settings.catNameTags ?? {}),
+        [targetId]: { name: nextName, material: nextMat },
+      };
+      if (nextName && settings.collarColor === 'none') {
+        settings.collarColor = 'red';
+      }
+    }
     const qTab = params.get('tab');
-    if (qTab === 'appearance' || qTab === 'interact' || qTab === 'system') activeTab = qTab;
+    if (qTab === 'appearance' || qTab === 'interact' || qTab === 'system') {
+      activeTab = qTab;
+    } else if (qTab === 'fishing') {
+      activeTab = 'interact';
+    }
     if (params.get('muted') === '1') settings.soundMuted = true;
     const qVol = params.get('vol');
     if (qVol !== null && Number.isFinite(Number(qVol))) {
       settings.soundVolume = normalizeVolume(Number(qVol));
     }
     if (params.get('collapsed') === '1') breedCollapsed = true;
+    if (params.get('startup') === '1') interactCollapsed.startup = false;
     if (params.get('admin') === '1') adminStatus = { supported: true, elevated: false };
     const qFed = params.get('fed');
     if (qFed !== null && Number.isFinite(Number(qFed))) {
       settings.treatFedCount = Math.max(0, Math.floor(Number(qFed)));
+    }
+    const qFlavor = params.get('flavor');
+    if (qFlavor === 'chicken' || qFlavor === 'salmon' || qFlavor === 'lobster') {
+      settings.treatFlavor = qFlavor;
+    }
+    if (params.get('fishing') === '1') fishingState.active = true;
+    const qCasts = params.get('casts');
+    if (qCasts !== null && Number.isFinite(Number(qCasts))) {
+      fishingState.fishingCasts = Math.max(0, Math.floor(Number(qCasts)));
+    }
+    const qTyping = params.get('typing');
+    if (qTyping !== null && Number.isFinite(Number(qTyping))) {
+      fishingState.typingProgress = Math.max(0, Math.floor(Number(qTyping)));
+    }
+    const qTypingOn = params.get('typingOn');
+    if (qTypingOn === '1' || qTypingOn === 'true') {
+      fishingState.typingCountEnabled = true;
+    }
+    const qCrown = params.get('crown');
+    if (qCrown === '1') {
+      fishingState.crownUnlocked = true;
+      fishingState.wearCrown = true;
+      fishingState.goldRodUnlocked = true;
+      fishingState.useGoldRod = true;
+      fishingState.dexCounts.crown = 1;
+    } else if (qCrown === 'unlocked') {
+      fishingState.crownUnlocked = true;
+      fishingState.wearCrown = false;
+      fishingState.goldRodUnlocked = true;
+      fishingState.useGoldRod = true;
+      fishingState.dexCounts.crown = 1;
+    }
+    const qIng = params.get('ing');
+    if (qIng) {
+      const [c, s, l] = qIng.split(',').map((v) => Math.max(0, Math.floor(Number(v) || 0)));
+      fishingState.treatBag = { chicken: c ?? 0, salmon: s ?? 0, lobster: l ?? 0 };
+      fishingState.dexCounts.drumstick = Math.max(fishingState.dexCounts.drumstick, c ?? 0);
+      fishingState.dexCounts.salmon = Math.max(fishingState.dexCounts.salmon, s ?? 0);
+      fishingState.dexCounts.lobster = Math.max(fishingState.dexCounts.lobster, l ?? 0);
+    }
+    const qBag = params.get('bag');
+    if (qBag) {
+      const [c, s, l] = qBag.split(',').map((v) => Math.max(0, Math.floor(Number(v) || 0)));
+      fishingState.treatBag = { chicken: c ?? 0, salmon: s ?? 0, lobster: l ?? 0 };
     }
     // Populate all 7 built-in characters (+ optional ?custom=N for multi-skin layout verification outside Tauri)
     catList = [
@@ -1392,6 +2418,12 @@ async function bootstrap(): Promise<void> {
       });
     }
   }
+  inTauriMode = inTauri;
+  await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
+  onLocaleLoaded(() => {
+    syncUI();
+    renderFooterUpdateState();
+  });
   syncUI();
   renderFooterUpdateState();
   switchTab(activeTab);
@@ -1470,6 +2502,23 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  // Cross-platform browser accelerator blocker (macOS WKWebView & Linux WebKitGTK lack Windows SetAreBrowserAcceleratorKeysEnabled)
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (recordingPauseHotkey) return;
+      const k = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      const isReload = e.key === 'F5' || (mod && k === 'r');
+      const isBrowserChrome = mod && (k === 'p' || k === 'f' || k === 'g' || k === '+' || k === '-' || k === '=' || k === '0');
+      const isHistoryNav = e.altKey && !mod && (e.key === 'ArrowLeft' || e.key === 'ArrowRight');
+      if (isReload || isBrowserChrome || isHistoryNav) {
+        e.preventDefault();
+      }
+    },
+    true,
+  );
+
   window.addEventListener('keydown', (e) => {
     if (recordingPauseHotkey) {
       e.preventDefault();
@@ -1494,7 +2543,14 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
-    if (e.key === 'Escape') closeMenu();
+    if (
+      e.key === 'Escape' &&
+      !e.isComposing &&
+      !nameTagComposing &&
+      document.activeElement !== nameTagInputEl
+    ) {
+      closeMenu();
+    }
   });
 
   if (scaleSliderEl) {
@@ -1597,8 +2653,38 @@ async function bootstrap(): Promise<void> {
   if (!inTauri) return;
 
   await listen<AppSettings>('kuro-settings', (ev) => {
+    const prevWinDisplayId = settings.windowsDisplayId ?? null;
+    const prevMacDisplayId = settings.displayId ?? null;
     settings = ev.payload;
+    const nextWinDisplayId = settings.windowsDisplayId ?? null;
+    const nextMacDisplayId = settings.displayId ?? null;
     syncUI();
+    if (
+      prevWinDisplayId !== nextWinDisplayId ||
+      prevMacDisplayId !== nextMacDisplayId
+    ) {
+      void invoke<DisplaySelectorState>('get_display_selector_state')
+        .then((next) => {
+          displaySelectorState = next;
+          syncDisplaySelectorUI();
+        })
+        .catch(() => {});
+    }
+  });
+
+  await listen<boolean>('kuro-pet-visibility', (ev) => {
+    petRuntimeStatus = { ...petRuntimeStatus, visible: Boolean(ev.payload) };
+    syncPetRuntimeUI();
+  });
+
+  await listen<boolean>('kuro-pause-guard', (ev) => {
+    const paused = Boolean(ev.payload);
+    petRuntimeStatus = {
+      ...petRuntimeStatus,
+      pausedGuard: paused,
+      visible: paused ? false : petRuntimeStatus.visible,
+    };
+    syncPetRuntimeUI();
   });
 
   await listen<string>('kuro-pause-hotkey-status', (ev) => {
@@ -1607,6 +2693,11 @@ async function bootstrap(): Promise<void> {
       pauseHotkeyStatus = st;
       renderPauseHotkeyUI();
     }
+  });
+
+  await listen<FishingSnapshot>('kuro-fishing-state', (ev) => {
+    applyFishingSnapshot(ev.payload);
+    syncFishingUI();
   });
 
   await listen<CatSkinConfig[]>('kuro-cats', (ev) => {
@@ -1638,15 +2729,39 @@ async function bootstrap(): Promise<void> {
 
   await listen('kuro-menu-opened', async () => {
     try {
-      const [latestSettings, latestCats, cachedUpd, resolvedLoc, hkStatus] = await Promise.all([
+      const [
+        latestSettings,
+        latestCats,
+        cachedUpd,
+        resolvedLoc,
+        hkStatus,
+        latestRuntime,
+        latestDisplays,
+        latestFishing,
+      ] = await Promise.all([
         invoke<AppSettings>('get_settings'),
         invoke<CatSkinConfig[]>('get_cats'),
         invoke<UpdateInfo | null>('get_cached_update_info').catch(() => null),
         invoke<string>('get_resolved_locale').catch(() => ''),
         invoke<string>('get_pause_hotkey_status').catch(() => 'active'),
+        invoke<PetRuntimeStatus>('get_pet_runtime_status').catch(() => petRuntimeStatus),
+        invoke<DisplaySelectorState>('get_display_selector_state').catch(
+          () => displaySelectorState,
+        ),
+        invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
       ]);
       settings = latestSettings;
+      petRuntimeStatus = latestRuntime;
+      displaySelectorState = latestDisplays;
+      if (latestFishing) {
+        applyFishingSnapshot(latestFishing);
+      }
       recordingPauseHotkey = false;
+      nameTagComposing = false;
+      if (nameTagDebounceTimer !== null) {
+        window.clearTimeout(nameTagDebounceTimer);
+        nameTagDebounceTimer = null;
+      }
       if (hkStatus === 'active' || hkStatus === 'conflict' || hkStatus === 'disabled') {
         pauseHotkeyStatus = hkStatus;
       }

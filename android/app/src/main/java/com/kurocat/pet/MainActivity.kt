@@ -2,6 +2,7 @@ package com.kurocat.pet
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -52,7 +53,11 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
     private var previewWebView: WebView? = null
     private var previewReady = false
     private var previewTreatActive = false
+    private var previewFishingActive = false
+    private var treatSessionId = 0
 
+    private lateinit var mainScrollView: ScrollView
+    private lateinit var previewCardView: FrameLayout
     private lateinit var previewBadge: TextView
     private lateinit var overlayStatusBadge: TextView
     private lateinit var overlayPermBtn: TextView
@@ -73,6 +78,25 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
     private lateinit var swHeadphones: SwitchCompat
     private lateinit var swTablet: SwitchCompat
     private lateinit var swFpsEco: SwitchCompat
+    private lateinit var collarLabelView: TextView
+    private lateinit var collarRowView: LinearLayout
+    private lateinit var nameTagContainer: LinearLayout
+    private lateinit var swNameTag: SwitchCompat
+    private lateinit var crownContainer: LinearLayout
+    private lateinit var swWearCrown: SwitchCompat
+    private lateinit var fishingCastsBadge: TextView
+    private lateinit var fishingLuckyBadge: TextView
+    private lateinit var btnFishingToggle: TextView
+    private lateinit var btnFishModeAuto: TextView
+    private lateinit var btnFishModeManual: TextView
+    private lateinit var swFishingTyping: SwitchCompat
+    private lateinit var fishingTypingProgText: TextView
+    private lateinit var goldRodContainer: LinearLayout
+    private lateinit var swUseGoldRod: SwitchCompat
+    private lateinit var dexChickenPill: TextView
+    private lateinit var dexSalmonPill: TextView
+    private lateinit var dexLobsterPill: TextView
+    private lateinit var dexCrownPill: TextView
 
     private val skinButtons = mutableMapOf<String, TextView>()
     private val langButtons = mutableMapOf<String, TextView>()
@@ -118,20 +142,41 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
     override fun onResume() {
         super.onResume()
         previewWebView?.onResume()
+        evalPreviewJs("window.__kuroSetDisplaySleeping && window.__kuroSetDisplaySleeping(false);")
         KuroEventBus.postMainActivityResumedChanged(true)
         refreshAllUi()
     }
 
     override fun onPause() {
         KuroEventBus.postMainActivityResumedChanged(false)
-        if (previewTreatActive) {
-            stopPreviewTreat()
-        }
+        stopPreviewTreat()
+        evalPreviewJs("window.__kuroSetDisplaySleeping && window.__kuroSetDisplaySleeping(true);")
         previewWebView?.onPause()
         super.onPause()
     }
 
+    override fun onStop() {
+        if (!isChangingConfigurations) {
+            if (previewFishingActive) {
+                stopPreviewFishing()
+            }
+            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.onTrimMemory(true);")
+        }
+        super.onStop()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!previewReady) return
+        val severe = level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        if (severe || level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.onTrimMemory($severe);")
+        }
+    }
+
     override fun onDestroy() {
+        KuroEventBus.previewFishingActive.set(false)
         KuroEventBus.unregister(this)
         previewWebView?.destroy()
         previewWebView = null
@@ -251,34 +296,214 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
         return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
     }
 
+    private fun isPreviewPrivacyActive(): Boolean =
+        (inAppPrivacyActive || KuroEventBus.privacyActive.get()) &&
+            KuroPrefs.isPrivacyGuardEnabled(this)
+
+    private fun isAnyFishingActiveNow(): Boolean =
+        previewFishingActive || KuroEventBus.overlayFishingActive.get()
+
+    private fun updatePreviewCardForFishing() {
+        if (!::previewCardView.isInitialized) return
+        val lp = previewCardView.layoutParams as? LinearLayout.LayoutParams
+        val targetH = dp(if (previewFishingActive) 292 else 238)
+        if (lp != null && lp.height != targetH) {
+            lp.height = targetH
+            previewCardView.layoutParams = lp
+            previewCardView.post {
+                evalPreviewJs("window.KuroAndroid && window.KuroAndroid.resize();")
+            }
+        }
+        if (::previewBadge.isInitialized) {
+            previewBadge.visibility = if (previewFishingActive) View.GONE else View.VISIBLE
+        }
+    }
+
+    private fun startPreviewFishing() {
+        if (isPreviewPrivacyActive()) {
+            Toast.makeText(this, t("toast_fishing_privacy"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (previewTreatActive) {
+            stopPreviewTreat()
+        }
+        previewFishingActive = true
+        KuroEventBus.previewFishingActive.set(true)
+        updatePreviewCardForFishing()
+        evalPreviewJs("window.KuroAndroid && window.KuroAndroid.startFishing();")
+        if (::mainScrollView.isInitialized) {
+            mainScrollView.smoothScrollTo(0, 0)
+        }
+        refreshFishingUi(KuroPrefs.getFishingState(this).copy(active = true))
+    }
+
+    private fun stopPreviewFishing() {
+        val wasActive = previewFishingActive
+        previewFishingActive = false
+        KuroEventBus.previewFishingActive.set(false)
+        if (wasActive) {
+            updatePreviewCardForFishing()
+        }
+        evalPreviewJs("window.KuroAndroid && window.KuroAndroid.stopFishing();")
+        refreshFishingUi(KuroPrefs.getFishingState(this).copy(active = false))
+    }
+
+    private fun onClickFishingToggle() {
+        if (KuroEventBus.overlayFishingActive.get()) {
+            KuroEventBus.postOverlayFishingCommand("stop")
+            return
+        }
+        if (previewFishingActive) {
+            stopPreviewFishing()
+            return
+        }
+        if (isPreviewPrivacyActive()) {
+            Toast.makeText(this, t("toast_fishing_privacy"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (KuroEventBus.overlayRunning.get() && !KuroEventBus.overlayHidden.get()) {
+            KuroEventBus.postOverlayFishingCommand("start")
+            Toast.makeText(this, t("toast_fishing_overlay_started"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        startPreviewFishing()
+    }
+
     private fun startPreviewTreat() {
         if (KuroPrefs.getBreed(this) == "dafeiyu") {
+            if (previewTreatActive) stopPreviewTreat()
             Toast.makeText(this, t("toast_treat_dafeiyu"), Toast.LENGTH_SHORT).show()
             return
         }
+        if (isPreviewPrivacyActive()) {
+            if (previewTreatActive) stopPreviewTreat()
+            return
+        }
+        val curFlavor = KuroPrefs.getTreatFlavor(this)
+        val (consumed, updatedFishing) = KuroPrefs.consumeTreatForFeeding(this, curFlavor)
+        if (!consumed) {
+            Toast.makeText(this, t("toast_treat_empty"), Toast.LENGTH_SHORT).show()
+            refreshTreatUi(updatedFishing)
+            return
+        }
+        if (previewFishingActive) {
+            stopPreviewFishing()
+        }
+        syncPreviewFishingStateJs(updatedFishing)
+        KuroEventBus.postFishingStateChanged(updatedFishing, "native")
+        treatSessionId += 1
         previewTreatActive = true
-        val flavor = JSONObject.quote(KuroPrefs.getTreatFlavor(this))
-        evalPreviewJs("window.KuroAndroid && window.KuroAndroid.startTreat($flavor);")
-        refreshTreatUi()
+        refreshTreatUi(updatedFishing)
+        val flavor = JSONObject.quote(curFlavor)
+        evalPreviewJs("window.KuroAndroid && window.KuroAndroid.startTreat($flavor, $treatSessionId);")
+        if (::mainScrollView.isInitialized) {
+            mainScrollView.smoothScrollTo(0, 0)
+        }
     }
 
     private fun stopPreviewTreat() {
+        treatSessionId += 1
         previewTreatActive = false
-        evalPreviewJs("window.KuroAndroid && window.KuroAndroid.stopTreat();")
+        evalPreviewJs("window.KuroAndroid && window.KuroAndroid.stopTreat($treatSessionId);")
         refreshTreatUi()
     }
 
-    private fun refreshTreatUi() {
+    private fun refreshTreatUi(state: KuroFishingState = KuroPrefs.getFishingState(this)) {
         if (!::previewBadge.isInitialized || !::btnTreatToggle.isInitialized) return
+        previewBadge.visibility = if (previewFishingActive) View.GONE else View.VISIBLE
         previewBadge.text = if (previewTreatActive) t("preview_treat_hint") else t("preview_hint")
+
+        val curFlavor = KuroPrefs.getTreatFlavor(this)
+        treatFlavorButtons["chicken"]?.text = "${t("treat_chicken")} ×${state.treatChicken}"
+        treatFlavorButtons["salmon"]?.text = "${t("treat_salmon")} ×${state.treatSalmon}"
+        treatFlavorButtons["lobster"]?.text = "${t("treat_lobster")} ×${state.treatLobster}"
+        treatFlavorButtons.forEach { (flavor, tv) -> styleSeg(tv, flavor == curFlavor) }
+
+        val stock = state.treatStock(curFlavor)
         if (previewTreatActive) {
             btnTreatToggle.text = t("btn_feed_stop")
             btnTreatToggle.setTextColor(0xFFFF9696.toInt())
             btnTreatToggle.background = roundedBg(0x2BFF5C5C, 10, 0x66FF5C5C, 1)
-        } else {
+        } else if (stock >= 1) {
             btnTreatToggle.text = t("btn_feed_start")
             btnTreatToggle.setTextColor(0xFF0B0E15.toInt())
             btnTreatToggle.background = roundedBg(0xFFFFAE42.toInt(), 10)
+        } else {
+            btnTreatToggle.text = t("btn_feed_empty")
+            btnTreatToggle.setTextColor(0xFF9FB0CB.toInt())
+            btnTreatToggle.background = roundedBg(0x18FFFFFF, 10, 0x26FFFFFF, 1)
+        }
+    }
+
+    private fun refreshFishingUi(state: KuroFishingState = KuroPrefs.getFishingState(this)) {
+        if (!::btnFishingToggle.isInitialized) return
+        val prevUpdating = updatingUi
+        updatingUi = true
+        try {
+            val fishingLive = state.active || isAnyFishingActiveNow()
+            fishingCastsBadge.text = String.format(t("fishing_casts_fmt"), state.fishingCasts)
+            if (state.fishingCasts <= 0) {
+                fishingCastsBadge.setTextColor(0xFFFF9696.toInt())
+                fishingCastsBadge.background = roundedBg(0x26FF5C5C, 99)
+            } else {
+                fishingCastsBadge.setTextColor(0xFF0B0E15.toInt())
+                fishingCastsBadge.background = roundedBg(0xFFC8F538.toInt(), 99)
+            }
+
+            if (state.luckyCastsLeft > 0) {
+                fishingLuckyBadge.text = "✨${state.luckyCastsLeft}"
+                fishingLuckyBadge.visibility = View.VISIBLE
+            } else {
+                fishingLuckyBadge.visibility = View.GONE
+            }
+
+            if (fishingLive) {
+                btnFishingToggle.text = t("btn_fishing_stop")
+                btnFishingToggle.setTextColor(0xFFFF9696.toInt())
+                btnFishingToggle.background = roundedBg(0x2BFF5C5C, 12, 0x66FF5C5C, 1)
+            } else {
+                btnFishingToggle.text = t("btn_fishing_start")
+                btnFishingToggle.setTextColor(0xFF0B0E15.toInt())
+                btnFishingToggle.background = roundedBg(0xFFC8F538.toInt(), 12)
+            }
+
+            styleSeg(btnFishModeAuto, state.playMode != "manual")
+            styleSeg(btnFishModeManual, state.playMode == "manual")
+
+            if (swFishingTyping.isChecked != state.typingCountEnabled) {
+                swFishingTyping.isChecked = state.typingCountEnabled
+            }
+            if (state.typingCountEnabled) {
+                fishingTypingProgText.text = String.format(
+                    t("fishing_typing_prog_fmt"),
+                    state.typingProgress,
+                    state.keysPerCast
+                )
+                fishingTypingProgText.visibility = View.VISIBLE
+            } else {
+                fishingTypingProgText.visibility = View.GONE
+            }
+
+            // Secret 1% unlocks: strictly hidden (View.GONE) until actually caught & unlocked!
+            crownContainer.visibility = if (state.crownUnlocked) View.VISIBLE else View.GONE
+            val wearCrown = state.crownUnlocked && state.wearCrown
+            if (swWearCrown.isChecked != wearCrown) {
+                swWearCrown.isChecked = wearCrown
+            }
+
+            goldRodContainer.visibility = if (state.goldRodUnlocked) View.VISIBLE else View.GONE
+            val useGoldRod = state.goldRodUnlocked && state.useGoldRod
+            if (swUseGoldRod.isChecked != useGoldRod) {
+                swUseGoldRod.isChecked = useGoldRod
+            }
+
+            dexChickenPill.text = String.format(t("fishing_dex_chicken_fmt"), state.dexDrumstick)
+            dexSalmonPill.text = String.format(t("fishing_dex_salmon_fmt"), state.dexSalmon)
+            dexLobsterPill.text = String.format(t("fishing_dex_lobster_fmt"), state.dexLobster)
+            dexCrownPill.text = t("fishing_dex_crown")
+            dexCrownPill.visibility = if (state.crownUnlocked) View.VISIBLE else View.GONE
+        } finally {
+            updatingUi = prevUpdating
         }
     }
 
@@ -288,6 +513,7 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
             setBackgroundColor(0xFF0B0E15.toInt())
             isFillViewport = true
         }
+        mainScrollView = scroll
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -349,6 +575,7 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
                 topMargin = dp(14)
             }
         }
+        previewCardView = previewCard
         val loadingLabel = TextView(this).apply {
             text = t("waking")
             setTextColor(0xFF8F9DB5.toInt())
@@ -403,6 +630,49 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
                             refreshTreatUi()
                         }
                     }
+
+                    @JavascriptInterface
+                    fun onTreatEndedWithSession(sessionId: Int) {
+                        runOnUiThread {
+                            if (sessionId != treatSessionId) return@runOnUiThread
+                            previewTreatActive = false
+                            refreshTreatUi()
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun onTreatSyncActive(active: Boolean, sessionId: Int) {
+                        runOnUiThread {
+                            if (sessionId != treatSessionId) return@runOnUiThread
+                            if (previewTreatActive != active) {
+                                previewTreatActive = active
+                                refreshTreatUi()
+                            }
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun onMemoryTrimHint() {
+                        runOnUiThread {
+                            previewWebView?.clearCache(false)
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun onFishingStateChanged(json: String) {
+                        runOnUiThread {
+                            val st = KuroPrefs.mergeFishingStateFromJson(this@MainActivity, json)
+                            val wasActive = previewFishingActive
+                            previewFishingActive = st.active
+                            KuroEventBus.previewFishingActive.set(st.active)
+                            if (wasActive != st.active) {
+                                updatePreviewCardForFishing()
+                            }
+                            KuroEventBus.postFishingStateChanged(st, "preview")
+                            refreshFishingUi(st)
+                            refreshTreatUi(st)
+                        }
+                    }
                 }, "KuroAndroidHost")
                 webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
@@ -414,87 +684,79 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
                         previewReady = true
                         loadingLabel.visibility = View.GONE
                         syncPreviewJs()
+                        if (previewTreatActive) {
+                            val flavor = JSONObject.quote(KuroPrefs.getTreatFlavor(this@MainActivity))
+                            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.startTreat($flavor, $treatSessionId);")
+                        }
+                        if (previewFishingActive) {
+                            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.startFishing();")
+                        }
                     }
                 }
                 loadUrl("https://appassets.androidplatform.net/assets/web/android-web.html")
                 setOnTouchListener { v, ev ->
-                    val w = v.width.coerceAtLeast(1).toFloat()
-                    val h = v.height.coerceAtLeast(1).toFloat()
-                    val nx = (ev.x / w).coerceIn(0f, 1f)
-                    val ny = (ev.y / h).coerceIn(0f, 1f)
-                    if (previewTreatActive) {
+                    if (previewFishingActive) {
                         when (ev.actionMasked) {
-                            MotionEvent.ACTION_DOWN -> {
+                            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_POINTER_DOWN -> {
                                 KuroEventBus.markPetTouchDown()
                                 v.parent?.requestDisallowInterceptTouchEvent(true)
-                                evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setTreatPointer($nx, $ny, true);")
-                                true
-                            }
-                            MotionEvent.ACTION_MOVE -> {
-                                val now = System.currentTimeMillis()
-                                if (now - lastMoveJsAt >= 24L) {
-                                    lastMoveJsAt = now
-                                    evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setTreatPointer($nx, $ny, true);")
-                                }
-                                true
                             }
                             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                                 v.parent?.requestDisallowInterceptTouchEvent(false)
-                                evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setTreatPointer($nx, $ny, false);")
-                                true
                             }
-                            else -> false
                         }
-                    } else {
-                        when (ev.actionMasked) {
-                            MotionEvent.ACTION_DOWN -> {
-                                KuroEventBus.markPetTouchDown()
-                                v.parent?.requestDisallowInterceptTouchEvent(true)
-                                downX = ev.x
-                                downY = ev.y
-                                downAt = System.currentTimeMillis()
-                                rubbing = false
-                                lastMoveJsAt = 0L
-                                true
-                            }
-                            MotionEvent.ACTION_MOVE -> {
-                                val dx = ev.x - downX
-                                val dy = ev.y - downY
-                                if (!rubbing && (dx * dx + dy * dy) >= rubSlopSq) {
-                                    rubbing = true
-                                }
-                                if (rubbing) {
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastMoveJsAt >= 30L) {
-                                        lastMoveJsAt = now
-                                        evalPreviewJs("window.KuroAndroid && window.KuroAndroid.petMove($nx, $ny, true);")
-                                    }
-                                }
-                                true
-                            }
-                            MotionEvent.ACTION_UP -> {
-                                v.parent?.requestDisallowInterceptTouchEvent(false)
-                                if (rubbing) {
-                                    rubbing = false
-                                    evalPreviewJs("window.KuroAndroid && window.KuroAndroid.petMove(-1, -1, false);")
-                                } else {
-                                    val dt = System.currentTimeMillis() - downAt
-                                    if (dt < 450L) {
-                                        evalPreviewJs("window.KuroAndroid && window.KuroAndroid.tapAt($nx, $ny);")
-                                    }
-                                }
-                                true
-                            }
-                            MotionEvent.ACTION_CANCEL -> {
-                                v.parent?.requestDisallowInterceptTouchEvent(false)
-                                if (rubbing) {
-                                    rubbing = false
-                                    evalPreviewJs("window.KuroAndroid && window.KuroAndroid.petMove(-1, -1, false);")
-                                }
-                                true
-                            }
-                            else -> false
+                        return@setOnTouchListener false
+                    }
+                    val w = v.width.coerceAtLeast(1).toFloat()
+                    val h = v.height.coerceAtLeast(1).toFloat()
+                    val nx = (if (ev.x.isFinite()) ev.x / w else 0.5f).coerceIn(0f, 1f)
+                    val ny = (if (ev.y.isFinite()) ev.y / h else 0.5f).coerceIn(0f, 1f)
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            KuroEventBus.markPetTouchDown()
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                            downX = ev.x
+                            downY = ev.y
+                            downAt = System.currentTimeMillis()
+                            rubbing = false
+                            lastMoveJsAt = 0L
+                            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.onPreviewTouch('down', $nx, $ny, false, false);")
+                            true
                         }
+                        MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                            val dx = ev.x - downX
+                            val dy = ev.y - downY
+                            if (!rubbing && (dx * dx + dy * dy) >= rubSlopSq) {
+                                rubbing = true
+                            }
+                            val now = System.currentTimeMillis()
+                            if (now - lastMoveJsAt >= 16L) {
+                                lastMoveJsAt = now
+                                evalPreviewJs("window.KuroAndroid && window.KuroAndroid.onPreviewTouch('move', $nx, $ny, $rubbing, false);")
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                            val wasRubbing = rubbing
+                            rubbing = false
+                            val isTap = !wasRubbing && (System.currentTimeMillis() - downAt) < 450L
+                            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.onPreviewTouch('up', $nx, $ny, $wasRubbing, $isTap);")
+                            true
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                            val wasRubbing = rubbing
+                            rubbing = false
+                            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.onPreviewTouch('cancel', $nx, $ny, $wasRubbing, false);")
+                            true
+                        }
+                        else -> false
                     }
                 }
             }
@@ -624,7 +886,7 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
         renderRow.addView(btnRender2d)
         skinCard.addView(renderRow)
 
-        addSubLabel(skinCard, t("label_collar"))
+        collarLabelView = addSubLabel(skinCard, t("label_collar"))
         val collarRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -647,10 +909,50 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
             collarButtons[id] = b
             collarRow.addView(b)
         }
+        collarRowView = collarRow
         skinCard.addView(collarRow)
 
+        nameTagContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        swNameTag = addSwitchRow(
+            nameTagContainer,
+            t("sw_nametag_title"),
+            t("sw_nametag_desc")
+        ) { checked ->
+            val curBreed = KuroPrefs.getBreed(this)
+            KuroPrefs.setNameTagHidden(this, curBreed, !checked)
+            KuroEventBus.postSettingsChanged()
+        }
+        skinCard.addView(nameTagContainer)
+
+        // Secret 1% Golden Crown toggle — strictly hidden (View.GONE) until unlocked by fishing!
+        crownContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        swWearCrown = addSwitchRow(
+            crownContainer,
+            t("sw_crown_title"),
+            t("sw_crown_desc")
+        ) { checked ->
+            val next = KuroPrefs.setFishingWearCrown(this, checked)
+            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setWearCrown($checked);")
+            KuroEventBus.postOverlayFishingCommand("toggle-crown", checked.toString())
+            refreshFishingUi(next)
+        }
+        skinCard.addView(crownContainer)
+
         addSubLabel(skinCard, t("label_treat"))
-        val treatRow = LinearLayout(this).apply {
+        val treatFlavorRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -659,36 +961,198 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
             ).apply { topMargin = dp(8) }
         }
         listOf(
-            "tuna" to t("treat_tuna"),
+            "chicken" to t("treat_chicken"),
             "salmon" to t("treat_salmon"),
-            "chicken" to t("treat_chicken")
+            "lobster" to t("treat_lobster")
         ).forEach { (flavor, label) ->
             val b = makeSegButton(label) {
                 KuroPrefs.setTreatFlavor(this, flavor)
-                if (previewTreatActive) {
-                    startPreviewTreat()
-                }
                 refreshAllUi()
             }
             treatFlavorButtons[flavor] = b
-            treatRow.addView(b)
+            treatFlavorRow.addView(b)
         }
+        skinCard.addView(treatFlavorRow)
         btnTreatToggle = TextView(this).apply {
             text = t("btn_feed_start")
             gravity = Gravity.CENTER
-            textSize = 12.5f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(11), dp(9), dp(11), dp(9))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = dp(6) }
+            ).apply { topMargin = dp(8) }
             setOnClickListener {
                 if (previewTreatActive) stopPreviewTreat() else startPreviewTreat()
             }
         }
-        treatRow.addView(btnTreatToggle)
-        skinCard.addView(treatRow)
+        skinCard.addView(btnTreatToggle)
+
+        // 3D & 2D Sailboat Fishing Card
+        val fishingCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(0xFF141926.toInt(), 18, 0x22FFFFFF, 1)
+            setPadding(dp(15), dp(14), dp(15), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+        }
+        val fishingHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        fishingHeader.addView(TextView(this).apply {
+            text = t("card_fishing")
+            setTextColor(0xFF9FB0CB.toInt())
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        fishingLuckyBadge = TextView(this).apply {
+            text = ""
+            visibility = View.GONE
+            setTextColor(0xFFFEF08A.toInt())
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(0x2AFACC15, 99, 0x55FACC15, 1)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+        }
+        fishingHeader.addView(fishingLuckyBadge)
+        fishingCastsBadge = TextView(this).apply {
+            text = String.format(t("fishing_casts_fmt"), KuroPrefs.INITIAL_FISHING_CASTS)
+            setTextColor(0xFF0B0E15.toInt())
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(0xFFC8F538.toInt(), 99)
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+        }
+        fishingHeader.addView(fishingCastsBadge)
+        fishingCard.addView(fishingHeader)
+
+        btnFishingToggle = TextView(this).apply {
+            text = t("btn_fishing_start")
+            gravity = Gravity.CENTER
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener { onClickFishingToggle() }
+        }
+        fishingCard.addView(btnFishingToggle)
+
+        addSubLabel(fishingCard, t("label_fishing_mode"), topMarginDp = 12)
+        val fishModeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        btnFishModeAuto = makeSegButton(t("fishing_mode_auto")) {
+            val next = KuroPrefs.setFishingPlayMode(this, "companion")
+            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setFishingPlayMode('companion');")
+            KuroEventBus.postOverlayFishingCommand("set-play-mode", "companion")
+            refreshFishingUi(next)
+        }
+        btnFishModeManual = makeSegButton(t("fishing_mode_manual")) {
+            val next = KuroPrefs.setFishingPlayMode(this, "manual")
+            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setFishingPlayMode('manual');")
+            KuroEventBus.postOverlayFishingCommand("set-play-mode", "manual")
+            refreshFishingUi(next)
+        }
+        fishModeRow.addView(btnFishModeAuto)
+        fishModeRow.addView(btnFishModeManual)
+        fishingCard.addView(fishModeRow)
+
+        addDivider(fishingCard)
+        swFishingTyping = addSwitchRow(
+            fishingCard,
+            t("sw_fishing_typing_title"),
+            t("sw_fishing_typing_desc")
+        ) { checked ->
+            val next = KuroPrefs.setFishingTypingCountEnabled(this, checked)
+            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setFishingTypingCount($checked);")
+            KuroEventBus.postOverlayFishingCommand("set-typing-count", checked.toString())
+            refreshFishingUi(next)
+        }
+        fishingTypingProgText = TextView(this).apply {
+            text = ""
+            visibility = View.GONE
+            setTextColor(0xFFC8F538.toInt())
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(6), 0, 0)
+        }
+        fishingCard.addView(fishingTypingProgText)
+
+        // Secret Golden Rod toggle — strictly hidden (View.GONE) until unlocked by fishing!
+        goldRodContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        addDivider(goldRodContainer)
+        swUseGoldRod = addSwitchRow(
+            goldRodContainer,
+            t("sw_gold_rod_title"),
+            t("sw_gold_rod_desc")
+        ) { checked ->
+            val next = KuroPrefs.setFishingUseGoldRod(this, checked)
+            evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setUseGoldRod($checked);")
+            KuroEventBus.postOverlayFishingCommand("toggle-gold-rod", checked.toString())
+            refreshFishingUi(next)
+        }
+        fishingCard.addView(goldRodContainer)
+
+        val dexRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        fun makeDexPill(gold: Boolean = false): TextView = TextView(this).apply {
+            gravity = Gravity.CENTER
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (gold) 0xFFFEF08A.toInt() else 0xFFDCE4F2.toInt())
+            background = if (gold) {
+                roundedBg(0x2AFACC15, 9, 0x55FACC15, 1)
+            } else {
+                roundedBg(0x14FFFFFF, 9, 0x20FFFFFF, 1)
+            }
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+        }
+        dexChickenPill = makeDexPill()
+        dexSalmonPill = makeDexPill()
+        dexLobsterPill = makeDexPill()
+        dexCrownPill = makeDexPill(gold = true).apply { visibility = View.GONE }
+        dexRow.addView(dexChickenPill)
+        dexRow.addView(dexSalmonPill)
+        dexRow.addView(dexLobsterPill)
+        dexRow.addView(dexCrownPill)
+        fishingCard.addView(dexRow)
+        root.addView(fishingCard)
 
         // Keyboard Layout & Scale Card
         val styleCard = makeCard(root, t("card_style"))
@@ -1152,8 +1616,8 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
         return scroll
     }
 
-    private fun addSubLabel(parent: LinearLayout, label: String, topMarginDp: Int = 14) {
-        parent.addView(TextView(this).apply {
+    private fun addSubLabel(parent: LinearLayout, label: String, topMarginDp: Int = 14): TextView {
+        val tv = TextView(this).apply {
             text = label
             setTextColor(0xFFE6ECF7.toInt())
             textSize = 13.5f
@@ -1161,7 +1625,9 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(topMarginDp) }
-        })
+        }
+        parent.addView(tv)
+        return tv
     }
 
     private fun makeCard(parent: LinearLayout, title: String): LinearLayout {
@@ -1326,6 +1792,9 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
             )
             return
         }
+        if (previewFishingActive) {
+            stopPreviewFishing()
+        }
         KuroOverlayService.start(this)
         refreshAllUi()
     }
@@ -1380,6 +1849,9 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
             }
 
             val curBreed = KuroPrefs.getBreed(this)
+            if (curBreed == "dafeiyu" && previewTreatActive) {
+                stopPreviewTreat()
+            }
             KuroPrefs.SKINS.forEach { skin ->
                 val tv = skinButtons[skin.id] ?: return@forEach
                 if (skin.id == curBreed) {
@@ -1397,11 +1869,19 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
             styleSeg(btnRender2d, curRender == "2d")
 
             val curCollar = KuroPrefs.getCollarColor(this)
+            val collarAllowed = curBreed != "dafeiyu"
+            collarLabelView.visibility = if (collarAllowed) View.VISIBLE else View.GONE
+            collarRowView.visibility = if (collarAllowed) View.VISIBLE else View.GONE
             collarButtons.forEach { (id, tv) -> styleSeg(tv, id == curCollar) }
+            nameTagContainer.visibility = if (collarAllowed && curCollar != "none") View.VISIBLE else View.GONE
+            val showNameTag = !KuroPrefs.isNameTagHidden(this, curBreed)
+            if (swNameTag.isChecked != showNameTag) {
+                swNameTag.isChecked = showNameTag
+            }
 
-            val curTreat = KuroPrefs.getTreatFlavor(this)
-            treatFlavorButtons.forEach { (flavor, tv) -> styleSeg(tv, flavor == curTreat) }
-            refreshTreatUi()
+            val fishingState = KuroPrefs.getFishingState(this).copy(active = isAnyFishingActiveNow())
+            refreshTreatUi(fishingState)
+            refreshFishingUi(fishingState)
 
             val curLayout = KuroPrefs.getLayout(this)
             styleSeg(btnLayout65, curLayout == "65")
@@ -1500,13 +1980,22 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
     }
 
     private fun syncPreviewJs() {
+        val overlayUp = KuroEventBus.overlayRunning.get()
         val json = KuroPrefs.toJsJson(
-            this,
+            ctx = this,
             privacyActive = inAppPrivacyActive || KuroEventBus.privacyActive.get(),
-            audioMuted = KuroEventBus.overlayRunning.get()
+            audioMuted = overlayUp,
+            hostRole = "preview",
+            countTypingKeys = !overlayUp
         )
         val escaped = JSONObject.quote(json)
         evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setSettings($escaped);")
+    }
+
+    private fun syncPreviewFishingStateJs(state: KuroFishingState) {
+        val json = KuroPrefs.fishingStateToJson(state, forceInactive = !previewFishingActive).toString()
+        val escaped = JSONObject.quote(json)
+        evalPreviewJs("window.KuroAndroid && window.KuroAndroid.syncFishingState($escaped);")
     }
 
     override fun onTypingBurst(count: Int, kind: String) {
@@ -1529,6 +2018,12 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
 
     override fun onPrivacyChanged(active: Boolean) {
         val effective = active && KuroPrefs.isPrivacyGuardEnabled(this)
+        if (effective && previewTreatActive) {
+            stopPreviewTreat()
+        }
+        if (effective && previewFishingActive) {
+            stopPreviewFishing()
+        }
         evalPreviewJs("window.KuroAndroid && window.KuroAndroid.setPrivacyMode($effective);")
     }
 
@@ -1544,5 +2039,14 @@ class MainActivity : AppCompatActivity(), KuroPetListener {
 
     override fun onOverlayStateChanged(running: Boolean) {
         refreshAllUi()
+    }
+
+    override fun onFishingStateChanged(state: KuroFishingState, source: String) {
+        if (source != "preview") {
+            syncPreviewFishingStateJs(state)
+        }
+        val effective = state.copy(active = state.active || isAnyFishingActiveNow())
+        refreshFishingUi(effective)
+        refreshTreatUi(effective)
     }
 }
